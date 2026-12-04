@@ -221,7 +221,7 @@ serializable XLA. CVXPy and ICORE's native C/C++ implementations use
 `jax.pure_callback`, which `jax.export` cannot serialize. Their
 `PTRSolver.exportable` is `False`; `solve_batched(save_compiled=True)` raises
 an error explaining the unsupported export. Select QPAX, Moreau, or ICORE
-with `solver_args={"backend": "jax"}` for an exportable backend.
+with `implementation="jax"` (the default) for an exportable backend.
 
 With `save_compiled=False`, CVXPy and native ICORE support in-process batches.
 Their host callback uses `vmap_method="sequential"`, so each batch element's

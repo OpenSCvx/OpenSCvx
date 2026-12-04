@@ -1724,7 +1724,7 @@ class Problem:
                         f"{type(self._solver).__name__} backend: its solve runs through a "
                         f"jax.pure_callback, which jax.export cannot serialize. Use an "
                         f"exportable backend (QPAXPTRSolver, MoreauPTRSolver, or "
-                        f"ICOREPTRSolver with backend='jax' in solver_args), or set "
+                        f"ICOREPTRSolver with implementation='jax'), or set "
                         f"save_compiled=False for in-process execution."
                     )
                 cache_file = get_solve_batched_cache_path(

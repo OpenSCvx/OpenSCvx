@@ -65,31 +65,49 @@ def native_cases():
         if key not in cases:
             native = build_brachistochrone("icore", n=6, constraint_style=style)
             # Solver options are documented as mutable before initialize().
-            native.solver.solver_args["backend"] = backend
+            native.solver.solver_args["implementation"] = backend
             cvxpy = build_brachistochrone("cvxpy", n=6, constraint_style=style)
             cases[key] = _initialize_pair(native, cvxpy)
         return cases[key]
 
     yield get
     for case in cases.values():
-        case.problem.solver.close()
+        case.problem.solver._close()
 
 
 def test_native_selection_capabilities_and_cache_identity():
-    assert ICOREPTRSolver().solver_args["backend"] == "jax"
+    assert ICOREPTRSolver().solver_args["implementation"] == "jax"
     digests = set()
-    for backend in ("jax", "c", "cpp"):
+    for implementation in ("jax", "c", "cpp"):
         solver = resolve_solver_config(
-            {"backend": "icore", "solver_args": {"backend": backend}}
+            {"backend": "icore", "implementation": implementation}
         ).build()
-        assert solver.solver_args["backend"] == backend
-        assert solver.exportable is (backend == "jax")
+        assert solver.solver_args["implementation"] == implementation
+        assert solver.exportable is (implementation == "jax")
+        assert ICOREPTRSolver(implementation=implementation).exportable is solver.exportable
         hasher = hashlib.sha256()
         solver._hash_into(hasher)
         digests.add(hasher.hexdigest())
     assert len(digests) == 3
-    with pytest.raises(ValueError, match="backend"):
-        ICOREPTRSolver(solver_args={"backend": "cuda"})
+    with pytest.raises(ValueError, match="implementation"):
+        ICOREPTRSolver(implementation="cuda")
+    with pytest.raises(ValueError, match="implementation"):
+        resolve_solver_config({"backend": "icore", "implementation": "cuda"})
+    with pytest.raises(ValueError, match="only valid for backend='icore'"):
+        resolve_solver_config({"backend": "qpax", "implementation": "c"})
+
+
+def test_native_build_failure_raises_from_initialize(monkeypatch):
+    """A failed native build surfaces from initialize(), not a JAX callback."""
+    import openscvx.solvers.icore_ptr_solver as mod
+
+    def fail(implementation):
+        raise RuntimeError(f"no {implementation} compiler")
+
+    monkeypatch.setattr(mod._icore_native, "build", fail)
+    problem = _make_double_integrator_problem(n=4, k_max=1, implementation="cpp")
+    with pytest.raises(RuntimeError, match="no cpp compiler"):
+        problem.initialize()
 
 
 @pytest.mark.parametrize("backend", ["c", "cpp"])
@@ -166,7 +184,7 @@ def test_native_user_cones_and_runtime_parameters_match_cvxpy(backend):
         lambda pos, vel, u: (ox.linalg.Norm(vel) <= radius[0]).convex().at(nodes),
     ]
     native = _make_double_integrator_problem(
-        k_max=1, constraints=constraints, solver_args={"backend": backend}
+        k_max=1, constraints=constraints, implementation=backend
     )
     cvxpy = _make_double_integrator_problem(backend="cvxpy", k_max=1, constraints=constraints)
     case = _initialize_pair(native, cvxpy)
@@ -183,14 +201,12 @@ def test_native_user_cones_and_runtime_parameters_match_cvxpy(backend):
             assert np.all(norms <= value + 1e-6)
             assert np.max(norms) > value - 1e-4
     finally:
-        native.solver.close()
+        native.solver._close()
 
 
 @pytest.mark.parametrize("backend", ["c", "cpp"])
 def test_native_iteration_limit_is_unknown_in_both_interfaces(backend):
-    problem = _make_double_integrator_problem(
-        n=4, k_max=1, max_iter=0, solver_args={"backend": backend}
-    )
+    problem = _make_double_integrator_problem(n=4, k_max=1, max_iter=0, implementation=backend)
     problem.initialize()
     populate_numpy_stash(problem)
     try:
@@ -199,7 +215,7 @@ def test_native_iteration_limit_is_unknown_in_both_interfaces(backend):
         assert int(solution.status_code) == int(StatusCode.UNKNOWN)
         assert problem.solver.solve().status == "unknown"
     finally:
-        problem.solver.close()
+        problem.solver._close()
 
 
 @pytest.mark.parametrize("backend", ["c", "cpp"])
@@ -246,8 +262,8 @@ def test_native_batched_export_reports_host_callback_limitation(native_cases, ba
         problem.settings.sim.save_compiled = False
 
 
-def test_native_close_and_reinitialize_do_not_reuse_old_workspace():
-    problem = _make_double_integrator_problem(n=4, k_max=1, solver_args={"backend": "c"})
+def test_native_reinitialize_does_not_reuse_old_workspace():
+    problem = _make_double_integrator_problem(n=4, k_max=1, implementation="c")
     problem.initialize()
     populate_numpy_stash(problem)
     solver = problem.solver
@@ -257,20 +273,14 @@ def test_native_close_and_reinitialize_do_not_reuse_old_workspace():
     solver.solver_args["max_iterations"] = 0
     # The settings snapshot changes only on initialize(), as for JAX backends.
     _assert_solution(old_callback(None, data), expected, atol=1e-9)
-    solver.close()
-    solver.close()
-    with pytest.raises(RuntimeError, match="closed"):
-        solver.iteration_callback()
-    # JAX versions differ in the wrapper type for a host callback exception.
-    with pytest.raises((RuntimeError, ValueError), match="closed"):
-        jax.block_until_ready(old_callback(None, data))
     solver.initialize(problem.lowered, problem.settings)
     try:
         assert int(solver.iteration_callback()(None, data).status_code) == int(StatusCode.UNKNOWN)
+        # JAX versions differ in the wrapper type for a host callback exception.
         with pytest.raises((RuntimeError, ValueError), match="closed"):
             jax.block_until_ready(old_callback(None, data))
     finally:
-        solver.close()
+        solver._close()
 
 
 def test_native_impulsive_bounds_check_post_jump_states_and_zero_pins():
@@ -293,7 +303,7 @@ def test_native_impulsive_bounds_check_post_jump_states_and_zero_pins():
             time=ox.Time(initial=0.0, final=1.0, min=0.0, max=10.0),
             N=3,
             float_dtype="float64",
-            solver={"backend": "icore", "solver_args": {"backend": "c"}},
+            solver={"backend": "icore", "implementation": "c"},
         )
         problem.settings.dev.printing = False
         problem.initialize()
@@ -315,7 +325,7 @@ def test_native_impulsive_bounds_check_post_jump_states_and_zero_pins():
         np.testing.assert_allclose(solution.x[0, 0], 2.0 + solution.u[0, impulse_index], atol=1e-7)
         np.testing.assert_allclose(solution.u[1, impulse_index], 0.0, atol=1e-10)
     finally:
-        problem.solver.close()
+        problem.solver._close()
 
     # The middle node is pinned to zero because it is not an impulse node.
     # Bounds requiring a strictly positive impulse make that model infeasible.
@@ -324,12 +334,12 @@ def test_native_impulsive_bounds_check_post_jump_states_and_zero_pins():
         solution = problem.solver.iteration_callback()(None, data)
         assert int(solution.status_code) == int(StatusCode.INFEASIBLE)
     finally:
-        problem.solver.close()
+        problem.solver._close()
 
 
 @pytest.mark.parametrize("backend", ["c", "cpp"])
 def test_native_scp_loop_tracks_cvxpy(backend):
-    native = _make_double_integrator_problem(n=4, k_max=3, solver_args={"backend": backend})
+    native = _make_double_integrator_problem(n=4, k_max=3, implementation=backend)
     cvxpy = _make_double_integrator_problem(backend="cvxpy", n=4, k_max=3)
     case = _initialize_pair(native, cvxpy)
     try:
@@ -339,4 +349,4 @@ def test_native_scp_loop_tracks_cvxpy(backend):
         np.testing.assert_allclose(actual["u"], expected["u"], atol=1e-3)
         np.testing.assert_allclose(actual["x"][-1, :2], [3.0, 3.0], atol=1e-6)
     finally:
-        native.solver.close()
+        native.solver._close()

@@ -18,9 +18,9 @@ must follow for use within successive convexification algorithms.
 
 import warnings
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 if TYPE_CHECKING:
     from openscvx.config import Config
@@ -282,6 +282,30 @@ class ConvexSolver(ABC):
 # =============================================================================
 
 
+class ICORESettings(BaseModel):
+    """ICORE settings accepted in ``solver_args``, with their defaults.
+
+    Validated by :class:`PTRSolverSpec` (dict / YAML configs) and by
+    :class:`~openscvx.solvers.icore_ptr_solver.ICOREPTRSolver` itself, so
+    direct construction and config-driven construction reject the same
+    inputs. Numerical settings use ICORE's own names and match
+    ``icore.Solver``'s defaults, except ``refinement_steps`` (2 rather than 5,
+    for speed).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    implementation: Literal["jax", "c", "cpp"] = "jax"
+    tolerance: float = Field(1e-8, gt=0, allow_inf_nan=False)
+    max_iterations: int = Field(200, ge=0)
+    refinement_steps: int = Field(2, ge=0)
+    regularization: float = Field(1e-11, ge=0, allow_inf_nan=False)
+    step_fraction: float = Field(0.99, gt=0, lt=1)
+    refinement_tolerance: float = Field(0.0, ge=0, allow_inf_nan=False)
+    riccati_mode: Literal[0, 1, 2] = 0
+    step_policy: Union[Literal["auto", "fixed", "adaptive"], Literal[0, 1, 2]] = "auto"
+
+
 class PTRSolverSpec(BaseModel):
     """Validates PTR solver configuration from dict/YAML input.
 
@@ -302,6 +326,10 @@ class PTRSolverSpec(BaseModel):
 
     Moreau-only:
         ``verbose``, ``device``, ``tol_gap_abs``, ``tol_feas``.
+
+    ICORE-only:
+        ``implementation`` (``"jax"``, ``"c"`` or ``"cpp"``). ICORE
+        ``solver_args`` are validated against :class:`ICORESettings`.
 
     Shared between QPAX and ICORE:
         ``solver_tol``.
@@ -338,6 +366,9 @@ class PTRSolverSpec(BaseModel):
     device: Optional[str] = None
     tol_gap_abs: Optional[float] = None
     tol_feas: Optional[float] = None
+
+    # ICORE-specific
+    implementation: Optional[Literal["jax", "c", "cpp"]] = None
 
     # Escape hatch for all backends
     solver_args: Optional[Dict[str, Any]] = None
@@ -395,6 +426,13 @@ class PTRSolverSpec(BaseModel):
                     f"{offenders} only valid for backend='moreau'; "
                     "remove these fields or set backend='moreau'."
                 )
+        if self.backend != "icore" and self.implementation is not None:
+            raise ValueError(
+                "implementation is only valid for backend='icore'; "
+                "remove this field or set backend='icore'."
+            )
+        if self.backend == "icore" and self.solver_args is not None:
+            ICORESettings.model_validate(self.solver_args)
         if self.backend == "moreau" and self.solver_tol is not None:
             raise ValueError(
                 "solver_tol is only valid for backend='qpax' or backend='icore'; "
@@ -413,6 +451,8 @@ class PTRSolverSpec(BaseModel):
                 kwargs["solver_tol"] = self.solver_tol
             if self.max_iter is not None:
                 kwargs["max_iter"] = self.max_iter
+            if self.implementation is not None:
+                kwargs["implementation"] = self.implementation
             if self.solver_args is not None:
                 kwargs["solver_args"] = self.solver_args
             return ICOREPTRSolver(**kwargs)

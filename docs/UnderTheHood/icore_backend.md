@@ -14,25 +14,31 @@ definition or a converter for each example.
 
 ## Select an implementation
 
-The outer `backend` selects the OpenSCvx adapter. The nested `backend`
-selects the ICORE implementation:
+`backend="icore"` selects the OpenSCvx adapter; the ICORE-only
+`implementation` field selects which ICORE implementation solves the
+subproblem:
 
 ```python
 import openscvx as ox
 
 solver = {
     "backend": "icore",
-    "solver_args": {"backend": "cpp", "tolerance": 1e-8},
+    "implementation": "cpp",
+    "solver_args": {"tolerance": 1e-8},
 }
 problem = ox.Problem(..., solver=solver, float_dtype="float64")
 ```
 
-Use `"c"` for native C or `"jax"` for JAX. Omitting the nested selector keeps
+Use `"c"` for native C or `"jax"` for JAX. Omitting `implementation` keeps
 the JAX default. Direct construction uses the same settings:
 
 ```python
-solver = ox.ICOREPTRSolver(solver_args={"backend": "c"})
+solver = ox.ICOREPTRSolver(implementation="c")
 ```
+
+The native library is compiled (or loaded from ICORE's build cache) during
+`initialize()`, so a missing compiler or failed build raises a plain Python
+error there rather than from inside a JAX callback.
 
 All three implementations require `float_dtype="float64"`. Native C and C++
 compile the same ICORE numerical sources with different compiler modes;
@@ -118,10 +124,9 @@ input to the next solve.
 Layout and ICORE settings, including implementation, tolerance, and iteration
 limit, are captured at initialization. Editing `solver_args` does not change
 an existing callback; reinitialize to apply new settings. Reinitialization
-closes the previous native workspace and creates a new callback. Explicit
-`ICOREPTRSolver.close()` also releases native storage after any active solve
-finishes. An old native callback remains attached to its closed workspace
-and cannot be reused after closing or reinitializing the solver.
+closes the previous native workspace (after any active solve finishes) and
+creates a new callback. An old native callback remains attached to its closed
+workspace and cannot be reused after reinitializing the solver.
 
 Only ICORE status zero maps to `OPTIMAL`. Other statuses indicate an iteration
 limit, numerical failure, invalid input, or allocation failure; they do not establish

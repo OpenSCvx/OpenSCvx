@@ -11,9 +11,9 @@ conic program) and :class:`openscvx.solvers.qpax_ptr_solver.QPAXPTRSolver`
 :class:`~openscvx.solvers.ptr_solver.NativePTRSolver`.
 
 The default JAX kernel (``icore.jax.core.make_solver``) is a pure ``jax.jit``
-function of the stage arrays. ``solver_args={"backend": "c"}`` or
-``{"backend": "cpp"}`` selects ICORE's native CPU solver instead, using a
-persistent workspace behind ``jax.pure_callback``. All three choices compose
+function of the stage arrays. ``implementation="c"`` or ``"cpp"`` selects
+ICORE's native CPU solver instead, using a persistent workspace behind
+``jax.pure_callback``. All three choices compose
 with ``jax.jit`` / ``jax.vmap``; native solves in a batch run sequentially and
 cannot be serialized by ``jax.export`` or automatically differentiated.
 
@@ -94,9 +94,7 @@ Note:
     so loading OpenSCvx never silently changes the global JAX dtype.
 """
 
-from copy import copy
 from dataclasses import dataclass, field
-from numbers import Integral, Real
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -104,6 +102,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .base import ICORESettings
 from .cones import NonnegConeConstraint, SOCConstraint
 from .ptr_solver import (
     NativePTRSolver,
@@ -116,11 +115,13 @@ from .ptr_solver import (
 _x64_before_import = jax.config.read("jax_enable_x64")
 try:
     from icore import Solver as _ICORENativeSolver
+    from icore import _native as _icore_native
     from icore.jax.core import make_solver as _icore_make_solver
 
     _ICORE_AVAILABLE = True
 except ImportError:  # pragma: no cover — exercised by the install-error test
     _ICORENativeSolver = None  # type: ignore[assignment]
+    _icore_native = None  # type: ignore[assignment]
     _icore_make_solver = None  # type: ignore[assignment]
     _ICORE_AVAILABLE = False
 finally:
@@ -154,52 +155,27 @@ _UNUSED_SLOT_HESS = 1.0
 # Row padding for inactive orthant rows: h − G w = 1 > 0 with G = 0.
 _PAD_H = 1.0
 
-# Native ICORE settings accepted in ``solver_args`` and their defaults. These
-# match ``icore.Solver`` except ``refinement_steps``, lowered from 5 to 2 for
-# speed (ICORE already handles the failure case extra refinement guards).
-_ICORE_DEFAULTS: Dict[str, Any] = {
-    "backend": "jax",
-    "tolerance": 1e-8,
-    "max_iterations": 200,
-    "refinement_steps": 2,
-    "regularization": 1e-11,
-    "step_fraction": 0.99,
-    "refinement_tolerance": 0.0,
-    "riccati_mode": 0,
-    "step_policy": "auto",
-}
+# ICORE settings accepted in ``solver_args`` and their defaults. The schema,
+# defaults and validation live in ICORESettings so PTRSolverSpec and direct
+# construction share them.
+_ICORE_DEFAULTS: Dict[str, Any] = ICORESettings().model_dump()
 _STEP_POLICIES = {"auto": 0, "fixed": 1, "adaptive": 2}
 
 
-def _validate_solver_args(args):
-    """Reject static option errors before building a JAX host callback."""
-    unknown = args.keys() - _ICORE_DEFAULTS.keys()
-    if unknown:
-        raise ValueError(
-            f"Unknown ICORE settings {sorted(unknown)} in solver_args; "
-            f"valid keys are {sorted(_ICORE_DEFAULTS)}."
-        )
-    if args["backend"] not in ("jax", "c", "cpp"):
-        raise ValueError("ICORE backend must be 'jax', 'c' or 'cpp'.")
-    for name in ("max_iterations", "refinement_steps"):
-        if not isinstance(args[name], Integral) or args[name] < 0:
-            raise ValueError(f"{name} must be a nonnegative integer.")
-    if not isinstance(args["riccati_mode"], Integral) or args["riccati_mode"] not in (0, 1, 2):
-        raise ValueError("riccati_mode must be 0, 1 or 2.")
-    for name in ("tolerance", "regularization", "refinement_tolerance", "step_fraction"):
-        value = args[name]
-        if not isinstance(value, Real) or not np.isfinite(value) or value < 0:
-            raise ValueError(f"{name} must be finite and nonnegative.")
-    if args["tolerance"] == 0:
-        raise ValueError("tolerance must be positive.")
-    if not 0 < args["step_fraction"] < 1:
-        raise ValueError("step_fraction must be strictly between zero and one.")
-    policy = args["step_policy"]
-    if not (
-        (isinstance(policy, str) and policy in _STEP_POLICIES)
-        or (isinstance(policy, Integral) and policy in (0, 1, 2))
-    ):
-        raise ValueError("step_policy must be 'auto', 'fixed', 'adaptive', or 0, 1, 2.")
+def _validate_solver_args(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate ICORE ``solver_args`` against :class:`ICORESettings`."""
+    return ICORESettings.model_validate(args).model_dump()
+
+
+def _build_native_library(implementation: str) -> None:
+    """Compile and load ICORE's native library outside any JAX callback.
+
+    ICORE has no public build entry point; ``icore.Solver`` builds lazily on
+    first construction. Doing it here surfaces a missing compiler or failed
+    build as a plain Python error from ``initialize()``. Both steps are cached
+    by ICORE, so the later ``icore.Solver`` construction reuses the library.
+    """
+    _icore_native._load_library(_icore_native.build(implementation))
 
 
 class _NativeWorkspace:
@@ -372,16 +348,19 @@ class ICOREPTRSolver(NativePTRSolver):
             gap falls below it. Defaults to ``1e-8``.
         max_iter: Maximum IPM iterations (ICORE ``max_iterations``).
             Defaults to ``200``.
-        solver_args: ``backend`` selects ``"jax"`` (default), ``"c"`` or
-            ``"cpp"``; the outer OpenSCvx solver backend remains ``"icore"``.
-            Native builds need a C/C++ compiler and cannot be exported or
-            automatically differentiated. Further numerical settings use
-            ICORE's native names:
+        implementation: ICORE implementation that solves the subproblem:
+            ``"jax"`` (default), ``"c"`` or ``"cpp"``. Native builds need a
+            C/C++ compiler, run on the CPU, and cannot be exported or
+            automatically differentiated. Defaults to ``"jax"``.
+        solver_args: Further ICORE settings (see
+            :class:`~openscvx.solvers.base.ICORESettings`), using ICORE's
+            native names:
             ``refinement_steps``, ``regularization``, ``step_fraction``,
             ``refinement_tolerance``, ``riccati_mode`` (0 auto, 1 classical,
             2 square-root) and ``step_policy`` (``"auto"``, ``"fixed"``,
-            ``"adaptive"``). ``tolerance`` / ``max_iterations`` are also
-            accepted but conflict with the named arguments above.
+            ``"adaptive"``). ``tolerance`` / ``max_iterations`` /
+            ``implementation`` are also accepted but conflict with the named
+            arguments above.
 
     Attributes:
         layout: :class:`_StageLayout` describing ICORE's stage variable.
@@ -395,38 +374,43 @@ class ICOREPTRSolver(NativePTRSolver):
         *,
         solver_tol: Optional[float] = None,
         max_iter: Optional[int] = None,
+        implementation: Optional[str] = None,
         solver_args: Optional[Dict[str, Any]] = None,
     ):
         if not _ICORE_AVAILABLE:
             raise ImportError(_INSTALL_HINT)
 
         merged = self._merge_solver_args(
-            {"tolerance": solver_tol, "max_iterations": max_iter}, solver_args, _ICORE_DEFAULTS
+            {
+                "tolerance": solver_tol,
+                "max_iterations": max_iter,
+                "implementation": implementation,
+            },
+            solver_args,
+            _ICORE_DEFAULTS,
         )
-        _validate_solver_args(merged)
-        super().__init__(merged)
+        super().__init__(_validate_solver_args(merged))
 
-        self._backend = merged["backend"]
+        self._implementation = self.solver_args["implementation"]
         self._static: Dict[str, Any] = {}
         self._solve_fn = None
         self._callback = None
         self._native_workspace = None
-        self._closed = False
 
     @property
     def exportable(self) -> bool:
         """Only ICORE's JAX kernel can be serialized by ``jax.export``."""
-        return self._backend == "jax"
+        return self._implementation == "jax"
 
-    def close(self) -> None:
-        """Release native resources; call ``initialize`` before solving again.
+    def _close(self) -> None:
+        """Release the previous initialization's native workspace, if any.
 
-        Previously compiled native callbacks retain their closed workspace
-        and cannot accidentally access a later initialization's model.
+        Callbacks compiled against it raise instead of reaching a later
+        initialization's model.
         """
         if self._native_workspace is not None:
             self._native_workspace.close()
-        self._closed = True
+            self._native_workspace = None
 
     # ------------------------------------------------------------------
     # Setup
@@ -470,17 +454,15 @@ class ICOREPTRSolver(NativePTRSolver):
             NotImplementedError: If cross-node constraints are present.
         """
         self._check_initialize(lowered)
-        args = dict(self.solver_args)
-        _validate_solver_args(args)
-        self.close()
+        args = _validate_solver_args(self.solver_args)
+        self._close()
         self._settings = settings
         self._static = self._build_static(settings)
-        self._backend = args.pop("backend")
+        self._implementation = args.pop("implementation")
         policy = args["step_policy"]
         policy = _STEP_POLICIES[policy] if isinstance(policy, str) else int(policy)
-        self._native_workspace = None
         self._solve_fn = None
-        if self._backend == "jax":
+        if self._implementation == "jax":
             args["step_policy"] = policy
             self._solve_fn = _icore_make_solver(
                 self._static["n_orth"],
@@ -489,6 +471,7 @@ class ICOREPTRSolver(NativePTRSolver):
                 **args,
             )
         else:
+            _build_native_library(self._implementation)
             args["step_policy"] = ("auto", "fixed", "adaptive")[policy]
             # Only CTCS rows reference virtual controls outside their ±nu-t
             # pair. Their activity is static and B contains identity in those
@@ -499,7 +482,7 @@ class ICOREPTRSolver(NativePTRSolver):
             self._native_workspace = _NativeWorkspace(
                 (self.layout.N + 1, self.layout.n_xa),
                 (self.layout.N, self.layout.n_v),
-                backend=self._backend,
+                backend=self._implementation,
                 nonnegative=self._static["n_orth"],
                 soc_sizes=self._static["soc_sizes"],
                 epigraph_controls=ne,
@@ -507,7 +490,6 @@ class ICOREPTRSolver(NativePTRSolver):
                 **args,
             )
         self._callback = None
-        self._closed = False
 
     # ------------------------------------------------------------------
     # Static structure
@@ -704,7 +686,7 @@ class ICOREPTRSolver(NativePTRSolver):
         """Solve the subproblem described by the ``update_*`` stash.
 
         Runs the same jitted :meth:`iteration_callback` the SCP loop uses, so
-        both entry points share one assembly.
+        both entry points share one self.
         """
         return self._solve_via_callback()
 
@@ -718,17 +700,10 @@ class ICOREPTRSolver(NativePTRSolver):
         is accepted only for cross-backend signature uniformity.
         """
         self._check_callback_ready()
-        if self._closed:
-            raise RuntimeError("ICOREPTRSolver is closed; call initialize() before solving again.")
         if self._callback is None:
             solve_fn = self._solve_fn
             workspace = self._native_workspace
-            # Bound assembly methods must not observe a different layout if
-            # this solver is later reinitialized before an old callback traces.
-            assembly = copy(self)
-            assembly.layout = copy(self.layout)
-            assembly._static = dict(self._static)
-            L = assembly.layout
+            L = self.layout
             native_shapes = {
                 "x": jax.ShapeDtypeStruct((L.N + 1, L.n_xa), jnp.float64),
                 "u": jax.ShapeDtypeStruct((L.N, L.n_v), jnp.float64),
@@ -737,10 +712,10 @@ class ICOREPTRSolver(NativePTRSolver):
 
             def step(state, data: SubproblemData) -> SubproblemSolution:
                 del state  # ICORE solves cold.
-                box_status = assembly._fixed_box_status(data)
+                box_status = self._fixed_box_status(data)
 
                 def solve(_):
-                    problem = assembly._assemble_ocp_jax(data)
+                    problem = self._assemble_ocp_jax(data)
                     if workspace is None:
                         result = solve_fn(problem)
                     else:
@@ -752,15 +727,15 @@ class ICOREPTRSolver(NativePTRSolver):
                     # NaN objective after a native validation failure.
                     return jax.lax.cond(
                         result["status"] == 3,
-                        lambda _: assembly._empty_solution(StatusCode.UNKNOWN),
-                        lambda _: assembly._build_solution_jax(result, data),
+                        lambda _: self._empty_solution(StatusCode.UNKNOWN),
+                        lambda _: self._build_solution_jax(result, data),
                         operand=None,
                     )
 
                 return jax.lax.cond(
                     box_status == int(StatusCode.OPTIMAL),
                     solve,
-                    lambda _: assembly._empty_solution(box_status),
+                    lambda _: self._empty_solution(box_status),
                     operand=None,
                 )
 

@@ -77,10 +77,10 @@ export PYTHONPATH="$PWD/ICORE${PYTHONPATH:+:$PYTHONPATH}"
 
 ICORE runs in double precision only, so construct problems with
 `float_dtype="float64"`. The default ICORE implementation is JAX; select
-the native C or C++ implementation through `solver_args`:
+the native C or C++ implementation with `implementation`:
 
 ```python
-solver = {"backend": "icore", "solver_args": {"backend": "cpp"}}  # or "c"
+solver = {"backend": "icore", "implementation": "cpp"}  # or "c"
 problem = ox.Problem(..., solver=solver, float_dtype="float64")
 ```
 
