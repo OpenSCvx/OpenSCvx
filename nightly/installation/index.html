@@ -25,7 +25,7 @@
       
       
       <link rel="icon" href="../assets/favicon.png">
-      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.1">
+      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.2">
     
     
       
@@ -583,6 +583,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Optional extras">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#icore-solver-backend" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ICORE solver backend
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -8364,6 +8381,8 @@
       
         
       
+        
+      
     
     
     
@@ -8489,6 +8508,34 @@
     
   
     cvxpy_ptr_solver
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Reference/solvers/icore_ptr_solver/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    icore_ptr_solver
   
 
     
@@ -12099,6 +12146,8 @@
       
         
       
+        
+      
     
     
     
@@ -12168,6 +12217,34 @@
     
   
     Lowering Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../UnderTheHood/icore_backend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ICORE solver backends
   
 
     
@@ -12289,6 +12366,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Optional extras">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#icore-solver-backend" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ICORE solver backend
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -12416,6 +12510,32 @@ because those scripts import Plotly and Viser at startup.</p>
 </tr>
 </tbody>
 </table>
+<h3 id="icore-solver-backend">ICORE solver backend<a class="headerlink" href="#icore-solver-backend" title="Permanent link">&para;</a></h3>
+<p>The <a href="https://github.com/sametuzun781/ICORE">ICORE</a> backend
+(<code>solver={"backend": "icore"}</code> or <code>ox.ICOREPTRSolver()</code>) is not yet published
+on PyPI, so there is no <code>icore</code> extra. Clone the repository and put it on
+<code>PYTHONPATH</code>. The revision below is pinned by OpenSCvx's ICORE CI job:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/sametuzun781/ICORE.git
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>git<span class="w"> </span>-C<span class="w"> </span>ICORE<span class="w"> </span>checkout<span class="w"> </span>a63ebffb005725a02d2c3e4247fb73aec453e590
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="nb">export</span><span class="w"> </span><span class="nv">PYTHONPATH</span><span class="o">=</span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">/ICORE</span><span class="si">${</span><span class="nv">PYTHONPATH</span><span class="p">:+:</span><span class="nv">$PYTHONPATH</span><span class="si">}</span><span class="s2">"</span>
+</span></code></pre></div>
+<p>ICORE runs in double precision only, so construct problems with
+<code>float_dtype="float64"</code>. The default ICORE implementation is JAX; select
+the native C or C++ implementation with <code>implementation</code>:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">solver</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"backend"</span><span class="p">:</span> <span class="s2">"icore"</span><span class="p">,</span> <span class="s2">"implementation"</span><span class="p">:</span> <span class="s2">"cpp"</span><span class="p">}</span>  <span class="c1"># or "c"</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">problem</span> <span class="o">=</span> <span class="n">ox</span><span class="o">.</span><span class="n">Problem</span><span class="p">(</span><span class="o">...</span><span class="p">,</span> <span class="n">solver</span><span class="o">=</span><span class="n">solver</span><span class="p">,</span> <span class="n">float_dtype</span><span class="o">=</span><span class="s2">"float64"</span><span class="p">)</span>
+</span></code></pre></div>
+<p>The JAX implementation needs JAX and NumPy. Native execution additionally needs
+a C/C++ compiler, <code>make</code>, and the build tools described in
+<a href="https://github.com/sametuzun781/ICORE/blob/a63ebffb005725a02d2c3e4247fb73aec453e590/docs/BUILDING.md">ICORE's build guide</a>.
+For the tested source revision, install CMake with:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"cmake&gt;=3.18,&lt;4"</span>
+</span></code></pre></div>
+<p>Use your system's development toolchain on Linux, Xcode Command Line Tools on
+macOS, or WSL on Windows. ICORE builds and caches its native library on first
+use. Native solves run on the CPU, including when called from JAX.</p>
+<p>See <a href="../UnderTheHood/icore_backend/">ICORE solver backends</a> for the supported
+model class, workspace reuse, batching, and export limits.</p>
 <h2 id="next-steps">Next steps<a class="headerlink" href="#next-steps" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Follow the <a href="../UsersGuide/00_introduction/">Users Guide</a> from a first model to a solve.</li>
@@ -12444,7 +12564,7 @@ because those scripts import Plotly and Viser at startup.</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="October 3, 2026 16:48:30 UTC">October 3, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 4, 2026 04:13:19 UTC">December 4, 2026</span>
   </span>
 
     

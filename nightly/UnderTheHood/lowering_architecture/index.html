@@ -18,14 +18,14 @@
         <link rel="prev" href="../vectorization_and_vmapping/">
       
       
-        <link rel="next" href="../batching_jit_grad/">
+        <link rel="next" href="../icore_backend/">
       
       
         
       
       
       <link rel="icon" href="../../assets/favicon.png">
-      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.1">
+      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.2">
     
     
       
@@ -8284,6 +8284,8 @@
       
         
       
+        
+      
     
     
     
@@ -8409,6 +8411,34 @@
     
   
     cvxpy_ptr_solver
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../Reference/solvers/icore_ptr_solver/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    icore_ptr_solver
   
 
     
@@ -12021,6 +12051,8 @@
       
         
       
+        
+      
     
     
     
@@ -12329,6 +12361,34 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../icore_backend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ICORE solver backends
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -12794,7 +12854,7 @@
 <p>This means JAX-lowered dynamics and constraints could be used with alternative solvers.</p>
 <h2 id="convex-subproblem-backends">Convex Subproblem Backends<a class="headerlink" href="#convex-subproblem-backends" title="Permanent link">&para;</a></h2>
 <p>The convex subproblem at each SCP iteration is solved by a concrete subclass
-of the abstract <code>PTRSolver</code> base. Three backends ship today:</p>
+of the abstract <code>PTRSolver</code> base. Four backends ship today:</p>
 <table>
 <thead>
 <tr>
@@ -12823,14 +12883,29 @@ of the abstract <code>PTRSolver</code> base. Three backends ship today:</p>
 <td><code>solver={"backend": "moreau"}</code></td>
 <td>JAX-native conic solver (<code>moreau.jax.Solver</code>). Sparse CSR assembly; SOC epigraphs for the L1 / pos PTR penalties (fewer variables and rows than QPAX). Warm-starts between SCP iterations. Same supported subset as QPAX (continuous and impulsive dynamics). Paves the way for user <code>.convex()</code> SOC support in a follow-up.</td>
 </tr>
+<tr>
+<td>ICORE</td>
+<td><code>ICOREPTRSolver</code></td>
+<td><code>solver={"backend": "icore"}</code></td>
+<td>Riccati-structured conic IPM. JAX by default; <code>implementation="c"</code> or <code>"cpp"</code> selects native CPU execution. All three share the stage assembly: augmented state <code>[x, u, t_vb]</code>, equalities eliminated through dynamics, uniform per-stage cones. The adapter certifies a safe native L1 epigraph prefix from the static CTCS layout. Supports user <code>.convex()</code> nonneg / SOC; rejects zero-cone, cross-node and L1 equalities. float64 only; cold-start. <a href="../icore_backend/">Details</a>.</td>
+</tr>
 </tbody>
 </table>
 <p>Each backend exposes two per-iteration entry points: the historical NumPy
 <code>update_*</code> + <code>solve()</code> stages (kept for direct / interactive solver use), and a
-JAX-pure <code>iteration_callback()</code> built once at <code>initialize()</code>. The callback
-returns a <code>(state, SubproblemData) -&gt; SubproblemSolution</code> callable; all three
-backends emit the same input/output pytree shape (CVXPy host-calls via
-<code>jax.pure_callback</code>).</p>
+JAX-compatible <code>iteration_callback()</code> built once at <code>initialize()</code>. The callback
+returns a <code>(state, SubproblemData) -&gt; SubproblemSolution</code> callable; all
+backends emit the same input/output pytree shape. CVXPy and native ICORE call
+their host solvers through <code>jax.pure_callback</code>; those solves remain CPU work
+inside a JIT-compiled loop.</p>
+<p>QPAX, Moreau, and ICORE inherit from <code>NativePTRSolver</code>
+(<code>openscvx/solvers/ptr_solver.py</code>), which owns everything they share: the
+named-argument / <code>solver_args</code> merge, the <code>x = S z + c</code> scaling, the
+supported-subset guards, the NumPy <code>update_*</code> stash (with <code>D_d</code> absorbed into
+<code>A_d</code> / <code>B_d</code> / <code>C_d</code>), packing that stash into a <code>SubproblemData</code>, and vmapped
+linearization of user <code>.convex()</code> cone functions. A new JAX backend implements
+only <code>create_variables</code>, <code>initialize</code>, <code>iteration_callback</code> and <code>solve</code> (which
+can simply be <code>_solve_via_callback()</code>).</p>
 <p><code>Problem.initialize()</code> fuses that callback with discretization, constraint
 linearization, the SCP metrics, and the autotuner into one JAX function —
 <code>iteration_fn</code>, built by <code>make_scp_iteration</code>
@@ -12862,19 +12937,27 @@ batched / JIT'd / differentiable workflows.</p>
 </span><span id="__span-6-11"><a id="__codelineno-6-11" name="__codelineno-6-11" href="#__codelineno-6-11"></a>
 </span><span id="__span-6-12"><a id="__codelineno-6-12" name="__codelineno-6-12" href="#__codelineno-6-12"></a><span class="c1"># JAX-native Moreau conic (requires the `moreau` extra: pip install openscvx[moreau]).</span>
 </span><span id="__span-6-13"><a id="__codelineno-6-13" name="__codelineno-6-13" href="#__codelineno-6-13"></a><span class="n">problem</span> <span class="o">=</span> <span class="n">ox</span><span class="o">.</span><span class="n">Problem</span><span class="p">(</span><span class="o">...</span><span class="p">,</span> <span class="n">solver</span><span class="o">=</span><span class="p">{</span><span class="s2">"backend"</span><span class="p">:</span> <span class="s2">"moreau"</span><span class="p">})</span>
+</span><span id="__span-6-14"><a id="__codelineno-6-14" name="__codelineno-6-14" href="#__codelineno-6-14"></a>
+</span><span id="__span-6-15"><a id="__codelineno-6-15" name="__codelineno-6-15" href="#__codelineno-6-15"></a><span class="c1"># Native ICORE C++ (requires an ICORE checkout and native build tools).</span>
+</span><span id="__span-6-16"><a id="__codelineno-6-16" name="__codelineno-6-16" href="#__codelineno-6-16"></a><span class="n">problem</span> <span class="o">=</span> <span class="n">ox</span><span class="o">.</span><span class="n">Problem</span><span class="p">(</span>
+</span><span id="__span-6-17"><a id="__codelineno-6-17" name="__codelineno-6-17" href="#__codelineno-6-17"></a>    <span class="o">...</span><span class="p">,</span>
+</span><span id="__span-6-18"><a id="__codelineno-6-18" name="__codelineno-6-18" href="#__codelineno-6-18"></a>    <span class="n">solver</span><span class="o">=</span><span class="p">{</span><span class="s2">"backend"</span><span class="p">:</span> <span class="s2">"icore"</span><span class="p">,</span> <span class="s2">"implementation"</span><span class="p">:</span> <span class="s2">"cpp"</span><span class="p">},</span>
+</span><span id="__span-6-19"><a id="__codelineno-6-19" name="__codelineno-6-19" href="#__codelineno-6-19"></a>    <span class="n">float_dtype</span><span class="o">=</span><span class="s2">"float64"</span><span class="p">,</span>
+</span><span id="__span-6-20"><a id="__codelineno-6-20" name="__codelineno-6-20" href="#__codelineno-6-20"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>Both JAX backends consume the global JAX dtype — pass <code>float_dtype="float64"</code>
-to <code>Problem</code> if you need tight inner-solver tolerances; the default <code>float32</code>
-is enough for
-many problems but caps the QP's conditioning.</p>
+<p>QPAX and Moreau consume the global JAX dtype — pass <code>float_dtype="float64"</code>
+to <code>Problem</code> if you need tight inner-solver tolerances. ICORE requires
+<code>float64</code> for every implementation. Native ICORE supports JIT and sequential
+batching through its host callback, but does not support whole-solve export
+or differentiation through the native solve.</p>
 <h2 id="further-reading">Further Reading<a class="headerlink" href="#further-reading" title="Permanent link">&para;</a></h2>
 <ul>
 <li><code>openscvx/symbolic/lower.py</code> — Main lowering implementation</li>
 <li><code>openscvx/lowered/</code> — Dataclass definitions</li>
 <li><code>openscvx/symbolic/lowerers/jax.py</code> — JAX visitor implementation</li>
 <li><code>openscvx/symbolic/lowerers/cvxpy.py</code> — CVXPy visitor implementation</li>
-<li><code>openscvx/solvers/ptr_solver.py</code> — Abstract <code>PTRSolver</code> contract</li>
-<li><code>openscvx/solvers/cvxpy_ptr_solver.py</code> / <code>qpax_ptr_solver.py</code> — Concrete backends</li>
+<li><code>openscvx/solvers/ptr_solver.py</code> — Abstract <code>PTRSolver</code> contract and the shared <code>NativePTRSolver</code> base</li>
+<li><code>openscvx/solvers/cvxpy_ptr_solver.py</code> / <code>qpax_ptr_solver.py</code> / <code>moreau_ptr_solver.py</code> / <code>icore_ptr_solver.py</code> — Concrete backends</li>
 </ul>
 
 
@@ -12898,7 +12981,7 @@ many problems but caps the QP's conditioning.</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="August 5, 2026 07:59:26 UTC">August 5, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 4, 2026 04:13:19 UTC">December 4, 2026</span>
   </span>
 
     
@@ -12960,13 +13043,13 @@ many problems but caps the QP's conditioning.</p>
         
         
           
-          <a href="../batching_jit_grad/" class="md-footer__link md-footer__link--next" aria-label="Next: Batching, JIT, and Grad with Problem.solve_jax()">
+          <a href="../icore_backend/" class="md-footer__link md-footer__link--next" aria-label="Next: ICORE solver backends">
             <div class="md-footer__title">
               <span class="md-footer__direction">
                 Next
               </span>
               <div class="md-ellipsis">
-                Batching, JIT, and Grad with Problem.solve_jax()
+                ICORE solver backends
               </div>
             </div>
             <div class="md-footer__button md-icon">

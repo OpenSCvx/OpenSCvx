@@ -15,7 +15,7 @@
         <link rel="canonical" href="https://openscvx.github.io/OpenSCvx/latest/UnderTheHood/batching_jit_grad/">
       
       
-        <link rel="prev" href="../lowering_architecture/">
+        <link rel="prev" href="../icore_backend/">
       
       
         <link rel="next" href="../custom_algorithms_autotuners/">
@@ -25,7 +25,7 @@
       
       
       <link rel="icon" href="../../assets/favicon.png">
-      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.1">
+      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.2">
     
     
       
@@ -8284,6 +8284,8 @@
       
         
       
+        
+      
     
     
     
@@ -8409,6 +8411,34 @@
     
   
     cvxpy_ptr_solver
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../Reference/solvers/icore_ptr_solver/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    icore_ptr_solver
   
 
     
@@ -12021,6 +12051,8 @@
       
         
       
+        
+      
     
     
     
@@ -12091,6 +12123,34 @@
     
   
     Lowering Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../icore_backend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ICORE solver backends
   
 
     
@@ -12216,10 +12276,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#cvxpy-cannot-be-exported" class="md-nav__link">
+  <a href="#host-solver-callbacks-cannot-be-exported" class="md-nav__link">
     <span class="md-ellipsis">
       
-        CVXPy cannot be exported
+        Host solver callbacks cannot be exported
       
     </span>
   </a>
@@ -12441,10 +12501,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#cvxpy-cannot-be-exported" class="md-nav__link">
+  <a href="#host-solver-callbacks-cannot-be-exported" class="md-nav__link">
     <span class="md-ellipsis">
       
-        CVXPy cannot be exported
+        Host solver callbacks cannot be exported
       
     </span>
   </a>
@@ -12788,15 +12848,19 @@ the two produce identical results.</p>
 <p>The exported artifact is closed and deployable, not composable: it is the
 <code>call_exported</code>-has-no-outer-<code>vmap</code>-rule wall again. Use <code>solve_jax</code> for
 user-driven <code>jax.vmap</code> / <code>jax.grad</code>; <code>solve_batched</code> for a cached batched solve.</p>
-<h3 id="cvxpy-cannot-be-exported">CVXPy cannot be exported<a class="headerlink" href="#cvxpy-cannot-be-exported" title="Permanent link">&para;</a></h3>
+<h3 id="host-solver-callbacks-cannot-be-exported">Host solver callbacks cannot be exported<a class="headerlink" href="#host-solver-callbacks-cannot-be-exported" title="Permanent link">&para;</a></h3>
 <p>Export requires every op in the loop — the backend solve included — to lower to
-serializable XLA. CVXPy's <code>iteration_callback</code> is a <code>jax.pure_callback</code>, and
-<code>jax.export</code> cannot serialize host callbacks. So <code>PTRSolver.exportable</code> is
-<code>False</code> for CVXPy (and <code>True</code> for QPAX / Moreau), and
-<code>solve_batched(save_compiled=True)</code> on the CVXPy backend <strong>raises a teaching
-error</strong> pointing at QPAX / Moreau rather than silently degrading to an uncached
-in-process solve. With <code>save_compiled=False</code>, CVXPy still runs <code>B</code> sequential
-in-process solves.</p>
+serializable XLA. CVXPy and ICORE's native C/C++ implementations use
+<code>jax.pure_callback</code>, which <code>jax.export</code> cannot serialize. Their
+<code>PTRSolver.exportable</code> is <code>False</code>; <code>solve_batched(save_compiled=True)</code> raises
+an error explaining the unsupported export. Select QPAX, Moreau, or ICORE
+with <code>implementation="jax"</code> (the default) for an exportable backend.</p>
+<p>With <code>save_compiled=False</code>, CVXPy and native ICORE support in-process batches.
+Their host callback uses <code>vmap_method="sequential"</code>, so each batch element's
+convex subproblem is solved serially on the CPU. JIT still compiles the JAX
+assembly and outer loop. It does not turn the native solver into a GPU kernel
+or supply a derivative rule for it. See <a href="../icore_backend/">ICORE solver backends</a>
+for the shared model adapter and native workspace lifecycle.</p>
 <h3 id="cache-invalidation-is-correctness-not-just-freshness">Cache invalidation is correctness, not just freshness<a class="headerlink" href="#cache-invalidation-is-correctness-not-just-freshness" title="Permanent link">&para;</a></h3>
 <p>The exported loop closes over far more than the symbolic problem does. Caching
 on the symbolic hash alone would silently deserialize a <strong>stale artifact</strong> when
@@ -12921,7 +12985,7 @@ The cost is per-iteration work × slowest-element iteration count.</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="August 5, 2026 07:59:26 UTC">August 5, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 4, 2026 04:13:19 UTC">December 4, 2026</span>
   </span>
 
     
@@ -12966,7 +13030,7 @@ The cost is per-iteration work × slowest-element iteration count.</p>
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href="../lowering_architecture/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Lowering Architecture">
+          <a href="../icore_backend/" class="md-footer__link md-footer__link--prev" aria-label="Previous: ICORE solver backends">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -12976,7 +13040,7 @@ The cost is per-iteration work × slowest-element iteration count.</p>
                 Previous
               </span>
               <div class="md-ellipsis">
-                Lowering Architecture
+                ICORE solver backends
               </div>
             </div>
           </a>
