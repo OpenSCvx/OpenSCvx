@@ -144,10 +144,24 @@ def test_icore_named_param_overlap_with_solver_args_raises():
 
 
 def test_icore_rejects_unknown_solver_args():
-    with pytest.raises(ValueError, match="Unknown ICORE settings"):
+    with pytest.raises(ValueError, match="abstol"):
         ICOREPTRSolver(solver_args={"abstol": 1e-6})
     with pytest.raises(ValueError, match="step_policy"):
         ICOREPTRSolver(solver_args={"step_policy": "greedy"})
+    with pytest.raises(ValueError, match="step_fraction"):
+        ICOREPTRSolver(solver_args={"step_fraction": 1.0})
+    with pytest.raises(ValueError, match="tolerance"):
+        ICOREPTRSolver(solver_tol=float("nan"))
+
+
+def test_icore_spec_validates_solver_args():
+    """The dict/YAML schema rejects bad ICORE settings before building."""
+    from openscvx.solvers import resolve_solver_config
+
+    with pytest.raises(ValueError, match="refinement_steps"):
+        resolve_solver_config({"backend": "icore", "solver_args": {"refinement_steps": -1}})
+    with pytest.raises(ValueError, match="abstol"):
+        resolve_solver_config({"backend": "icore", "solver_args": {"abstol": 1e-6}})
 
 
 def test_icore_spec_build_and_field_validation():
