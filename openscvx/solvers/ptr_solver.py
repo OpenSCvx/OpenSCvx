@@ -43,7 +43,7 @@ Backends:
 
 QPAX, Moreau and ICORE share their non-assembly plumbing (argument merging,
 scaling, guards, the ``update_*`` stash and its packing into
-:class:`SubproblemData`) through :class:`JaxPTRSolver`.
+:class:`SubproblemData`) through :class:`NativePTRSolver`.
 """
 
 from abc import abstractmethod
@@ -651,8 +651,13 @@ class PTRSolver(ConvexSolver):
 # ---------------------------------------------------------------------------
 
 
-class JaxPTRSolver(PTRSolver):
+class NativePTRSolver(PTRSolver):
     """Shared plumbing for PTR backends whose subproblem solve is pure JAX.
+
+    "Native" means the backend assembles and solves the convex subproblem
+    directly in JAX, as opposed to
+    :class:`~openscvx.solvers.cvxpy_ptr_solver.CVXPyPTRSolver`, which states it
+    through the CVXPy modeling interface.
 
     QPAX, Moreau and ICORE differ only in how they assemble, dispatch and
     unpack the subproblem. This class owns everything else they have in

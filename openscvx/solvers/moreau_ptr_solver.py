@@ -65,7 +65,7 @@ from scipy import sparse as sp
 
 from .cones import NonnegConeConstraint, SOCConstraint, ZeroConeConstraint
 from .ptr_solver import (
-    JaxPTRSolver,
+    NativePTRSolver,
     PTRSolveResult,
     StatusCode,
     SubproblemData,
@@ -254,7 +254,7 @@ class _ConicLayout:
 # ---------------------------------------------------------------------------
 
 
-class MoreauPTRSolver(JaxPTRSolver):
+class MoreauPTRSolver(NativePTRSolver):
     """JAX-native conic backend for the PTR convex subproblem.
 
     Assembles each SCP subproblem as a sparse conic program and dispatches to

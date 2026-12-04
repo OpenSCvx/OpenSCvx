@@ -185,7 +185,7 @@ returns a `(state, SubproblemData) -> SubproblemSolution` callable; all
 backends emit the same input/output pytree shape (CVXPy host-calls via
 `jax.pure_callback`).
 
-The three pure-JAX backends inherit from `JaxPTRSolver`
+The three pure-JAX backends inherit from `NativePTRSolver`
 (`openscvx/solvers/ptr_solver.py`), which owns everything they share: the
 named-argument / `solver_args` merge, the `x = S z + c` scaling, the
 supported-subset guards, the NumPy `update_*` stash (with `D_d` absorbed into
@@ -241,5 +241,5 @@ many problems but caps the QP's conditioning.
 - `openscvx/lowered/` — Dataclass definitions
 - `openscvx/symbolic/lowerers/jax.py` — JAX visitor implementation
 - `openscvx/symbolic/lowerers/cvxpy.py` — CVXPy visitor implementation
-- `openscvx/solvers/ptr_solver.py` — Abstract `PTRSolver` contract and the shared `JaxPTRSolver` base
+- `openscvx/solvers/ptr_solver.py` — Abstract `PTRSolver` contract and the shared `NativePTRSolver` base
 - `openscvx/solvers/cvxpy_ptr_solver.py` / `qpax_ptr_solver.py` / `moreau_ptr_solver.py` / `icore_ptr_solver.py` — Concrete backends

@@ -209,7 +209,7 @@ def subproblem_data_from_numpy_stash(solver) -> SubproblemData:
 
     After one ``update_*`` cycle the solver has every per-iteration array on
     hand (``solver._dyn`` / ``solver._cons`` / ``solver._pen``). QPAX, Moreau
-    and ICORE share :class:`~openscvx.solvers.ptr_solver.JaxPTRSolver`, whose
+    and ICORE share :class:`~openscvx.solvers.ptr_solver.NativePTRSolver`, whose
     ``_subproblem_data_from_stash`` rebuilds the stacked-array layout the JAX
     callback expects, so both assembly paths see the same iterate.
 

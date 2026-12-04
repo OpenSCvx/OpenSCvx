@@ -56,7 +56,7 @@ from openscvx.config import Config
 
 from .cones import NonnegConeConstraint, ZeroConeConstraint
 from .ptr_solver import (
-    JaxPTRSolver,
+    NativePTRSolver,
     PTRSolveResult,
     StatusCode,
     SubproblemData,
@@ -161,7 +161,7 @@ class _QPLayout:
         return self.sl_s_pos[c].start + k
 
 
-class QPAXPTRSolver(JaxPTRSolver):
+class QPAXPTRSolver(NativePTRSolver):
     """JAX-native QP backend for the PTR convex subproblem.
 
     Assembles each SCP subproblem as a flat ``(Q, q, A, b, G, h)`` and

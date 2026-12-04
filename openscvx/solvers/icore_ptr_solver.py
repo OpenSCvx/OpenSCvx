@@ -8,7 +8,7 @@ backend sits alongside
 :class:`openscvx.solvers.moreau_ptr_solver.MoreauPTRSolver` (general sparse
 conic program) and :class:`openscvx.solvers.qpax_ptr_solver.QPAXPTRSolver`
 (dense QP), and shares their plumbing through
-:class:`~openscvx.solvers.ptr_solver.JaxPTRSolver`.
+:class:`~openscvx.solvers.ptr_solver.NativePTRSolver`.
 
 ICORE's JAX kernel (``icore.jax.core.make_solver``) is a pure ``jax.jit``
 function of the stage arrays, so :meth:`ICOREPTRSolver.iteration_callback`
@@ -99,7 +99,7 @@ import numpy as np
 
 from .cones import NonnegConeConstraint, SOCConstraint
 from .ptr_solver import (
-    JaxPTRSolver,
+    NativePTRSolver,
     PTRSolveResult,
     StatusCode,
     SubproblemData,
@@ -145,12 +145,13 @@ _UNUSED_SLOT_HESS = 1.0
 # Row padding for inactive orthant rows: h − G w = 1 > 0 with G = 0.
 _PAD_H = 1.0
 
-# Native ICORE settings accepted in ``solver_args`` and their defaults (the
-# same defaults as ``icore.Solver``).
+# Native ICORE settings accepted in ``solver_args`` and their defaults. These
+# match ``icore.Solver`` except ``refinement_steps``, lowered from 5 to 2 for
+# speed (ICORE already handles the failure case extra refinement guards).
 _ICORE_DEFAULTS: Dict[str, Any] = {
     "tolerance": 1e-8,
     "max_iterations": 200,
-    "refinement_steps": 5,
+    "refinement_steps": 2,
     "regularization": 1e-11,
     "step_fraction": 0.99,
     "refinement_tolerance": 0.0,
@@ -245,7 +246,7 @@ class _StageLayout:
 # ---------------------------------------------------------------------------
 
 
-class ICOREPTRSolver(JaxPTRSolver):
+class ICOREPTRSolver(NativePTRSolver):
     """Riccati-structured conic backend for the PTR convex subproblem.
 
     Recasts each SCP subproblem as a stage-wise conic OCP and solves it with
