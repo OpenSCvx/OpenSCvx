@@ -198,8 +198,11 @@ def segment_tip_paths_from_V(
     return paths
 
 
-def visualize(results) -> None:
+def visualize(results, export_viser_path=None) -> None:
     """Animate the triple-link cartpole using the SCP multi-shoot matrix ``V``.
+
+    If ``export_viser_path`` is given, the animation is written there as a
+    ``.viser`` recording (docs home page) and the function returns without serving.
 
     When ``results.discretization_history`` is present, every plot and the 3D rig
     use propagated states read directly from ``V`` (same unpacking as the realtime
@@ -208,10 +211,12 @@ def visualize(results) -> None:
     import plotly.graph_objects as go
     import viser
 
+    from examples.plotting_viser import _set_scene_background
     from openscvx.plotting.viser import (
         add_animated_trail,
         add_animation_controls,
         compute_velocity_colors,
+        create_server,
     )
     from openscvx.plotting.viser.plotly_integration import add_animated_plotly_vline
 
@@ -280,7 +285,8 @@ def visualize(results) -> None:
     upright_tip = np.array([0.0, 0.0, L1 + L2 + L3])
 
     # ── Viser server ───────────────────────────────────────────────────────────
-    server = viser.ViserServer()
+    server = create_server(None, dark_mode=True, show_grid=False, show_origin=False)
+    _set_scene_background(server, (0, 0, 0))
     server.scene.set_up_direction("+z")
 
     rail = np.array([[[-4.0, 0.0, 0.0], [4.0, 0.0, 0.0]]], dtype=np.float32)
@@ -477,6 +483,35 @@ def visualize(results) -> None:
         for handle, pos in zip(ms_joint_handles, (h1, h2, h3)):
             handle.position = tuple(float(v) for v in pos)
 
+    if export_viser_path is not None:
+        from examples._viser_embed_export import (
+            export_animated_viser_recording,
+            print_viser_embed_followup,
+        )
+
+        server.scene.remove_by_name("/target")
+
+        # Face-on view of the x-z swing plane from -y.
+        swing = np.vstack([cart_pos, tip_pos])
+        center = swing.mean(axis=0)
+        server.initial_camera.position = (float(center[0]), -3.2, float(center[2]) + 0.4)
+        server.initial_camera.look_at = tuple(float(v) for v in center)
+        server.initial_camera.up = (0.0, 0.0, 1.0)
+
+        def step_frame(frame_idx: int) -> None:
+            update_multishot_scene(frame_idx)
+            update_trail(frame_idx)
+
+        saved = export_animated_viser_recording(
+            server,
+            step_frame=step_frame,
+            n_frames=len(t_play),
+            output_path=export_viser_path,
+            max_keyframes=120,
+        )
+        print_viser_embed_followup(saved)
+        return
+
     add_animation_controls(
         server,
         t_play,
@@ -587,6 +622,15 @@ if __name__ == "__main__":
     print(f"Final joint angles [deg]: {np.rad2deg(final_q[1:])}")
     print(f"Final cart position:      {final_q[0]:.4f} m")
     print(f"Final joint rates [rad/s]:{final_qd[1:]}")
+
+    from examples._viser_embed_export import default_recording_path, parse_export_viser_path
+
+    export_path = parse_export_viser_path(
+        default_output=default_recording_path("triple_cartpole_mjx")
+    )
+    if export_path is not None:
+        visualize(results, export_viser_path=export_path)
+        raise SystemExit(0)
 
     from openscvx.plotting import plot_controls, plot_states
 

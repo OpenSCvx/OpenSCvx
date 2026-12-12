@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Viser</title>
+    <style>html, body { margin: 0; background: #000; }</style>
+    <!--
+      Shared-cache wrapper for the Viser playback client (used by the docs home-page embeds).
+
+      Each embed needs its own ``?playbackPath=...``, but browsers cache by full URL, so
+      pointing every iframe at ``index.html?playbackPath=...`` re-downloads the ~3 MB client
+      once per viewer. This page instead fetches ``index.html`` from one query-free URL (one
+      download, then served from the HTTP cache) and writes it into this document. The URL
+      bar still carries ``?playbackPath=...``, which is where the client reads it from.
+    -->
+    <script>
+      (async () => {
+        const client = new URL("index.html", location.href);
+        try {
+          const res = await fetch(client, { credentials: "same-origin" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const html = await res.text();
+          document.open();
+          document.write(html);
+          document.close();
+        } catch (err) {
+          // Fall back to loading the client directly (works, just without the shared cache).
+          console.warn("Viser embed wrapper: falling back to direct load", err);
+          location.replace(client.pathname + location.search);
+        }
+      })();
+    </script>
+  </head>
+  <body></body>
+</html>

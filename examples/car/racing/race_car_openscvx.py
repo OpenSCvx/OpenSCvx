@@ -356,6 +356,28 @@ if __name__ == "__main__":
     print(f"  Max speed    : {nodes['v'].max():.3f} m/s")
     print(f"  Converged    : {results.converged}")
 
+    # ``--export-viser [PATH]`` writes the docs home-page recording instead of plotting.
+    from examples._viser_embed_export import (
+        default_recording_path,
+        export_handle_and_exit,
+        parse_export_viser_path,
+    )
+
+    export_path = parse_export_viser_path(default_output=default_recording_path("race_car"))
+    if export_path is not None:
+        from examples.car.racing._viser import create_race_car_viser_server
+
+        handle = create_race_car_viser_server(
+            results,
+            track_file="LMS_Track.txt",
+            lane_width=n.max[0],
+            distance_marker_step=None,
+            controls="manual",
+        )
+        # Text labels render as blank squares in the embedded player.
+        handle.server.scene.remove_by_name("/track/start_finish/label")
+        export_handle_and_exit(handle, export_path)
+
     if os.environ.get("OPENSCVX_NO_PLOT") is None:
         plot_states(results).show()
         plot_controls(results).show()

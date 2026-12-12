@@ -155,6 +155,33 @@ def export_animated_viser_recording(
     return path
 
 
+def default_recording_path(name: str) -> Path:
+    """``docs/assets/viser-recordings/<name>.viser`` under the repo root."""
+    return repo_root_containing_pyproject(Path(__file__).parent) / (
+        f"docs/assets/viser-recordings/{name}.viser"
+    )
+
+
+def export_handle_and_exit(
+    handle,
+    output_path: str | Path,
+    *,
+    fps: float = 24.0,
+    max_keyframes: int = 80,
+) -> None:
+    """Record an ``AnimatedServerHandle`` (``.server`` / ``.step`` / ``.n_frames``) and exit."""
+    saved = export_animated_viser_recording(
+        handle.server,
+        step_frame=handle.step,
+        n_frames=handle.n_frames,
+        output_path=output_path,
+        fps=fps,
+        max_keyframes=max_keyframes,
+    )
+    print_viser_embed_followup(saved)
+    raise SystemExit(0)
+
+
 def print_viser_embed_followup(saved: Path) -> None:
     """Print the usual next steps after writing a ``.viser`` file."""
     rel = saved.name

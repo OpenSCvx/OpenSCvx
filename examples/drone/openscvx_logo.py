@@ -452,6 +452,34 @@ if __name__ == "__main__":
     vehicle_mesh = make_quadrotor_mesh()
     vehicle_mesh_color = (200, 200, 210)
 
+    # ``--export-viser [PATH]`` writes the docs home-page recording instead of serving.
+    from examples._viser_embed_export import (
+        default_recording_path,
+        export_handle_and_exit,
+        parse_export_viser_path,
+        set_initial_camera_look_at_trajectory,
+    )
+
+    export_path = parse_export_viser_path(default_output=default_recording_path("openscvx_logo"))
+    if export_path is not None:
+        # Drop the moving-target overlay (red target sphere, green target-direction
+        # trace); keep the drone's own cyan boresight trace of the logo.
+        results["moving_subject"] = False
+        handle = create_animated_plotting_server(
+            results,
+            thrust_key="thrust_force",
+            show_grid=True,
+            dark_mode=True,
+            vehicle_mesh=vehicle_mesh,
+            vehicle_mesh_color=vehicle_mesh_color,
+            controls="manual",
+        )
+        # Elevated oblique view from the +x side of the logo.
+        set_initial_camera_look_at_trajectory(
+            handle.server, target_traj, eye_offset=(14.0, 6.0, 4.0)
+        )
+        export_handle_and_exit(handle, export_path)
+
     server = create_animated_plotting_server(
         results,
         thrust_key="thrust_force",

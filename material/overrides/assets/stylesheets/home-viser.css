@@ -14,17 +14,23 @@
 }
 
 .osc-home-viser .osc-home-dropin__inner {
-  /* Default drop-in inner is 52rem; widen so two viewers can scale up. */
+  /* Default drop-in inner is 52rem; widen so the viewer grid can scale up. */
   max-width: min(94vw, 80rem);
 }
 
 .osc-home-viser__grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: clamp(0.85rem, 2.5vw, 1.5rem);
   margin: 0 auto;
   max-width: 100%;
   text-align: center;
+}
+
+@media (max-width: 1220px) {
+  .osc-home-viser__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 860px) {

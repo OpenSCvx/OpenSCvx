@@ -487,8 +487,13 @@ def _create_race_car_viser_server(
     chase_distance: float = 0.16,
     chase_vertical_offset: float = 0.09,
     title: str = "Race Car",
-) -> "viser.ViserServer":
-    """Build the race-car Viser scene; optionally enable a chase camera."""
+    controls: str = "gui",
+):
+    """Build the race-car Viser scene; optionally enable a chase camera.
+
+    ``controls="manual"`` skips the GUI playback loop and returns an
+    ``AnimatedServerHandle`` (used for ``.viser`` recording export).
+    """
     import viser.transforms as vtf
 
     from openscvx.plotting.viser import (
@@ -553,13 +558,6 @@ def _create_race_car_viser_server(
     wheel_fl = car["wheels"]["fl"]
     wheel_fr = car["wheels"]["fr"]
 
-    vel_arrow = server.scene.add_line_segments(
-        "/car/velocity",
-        points=np.zeros((1, 2, 3), dtype=np.float32),
-        colors=np.array([80, 255, 160], dtype=np.uint8),
-        line_width=3.0,
-    )
-
     hud = {"markdown": None}
 
     def _throttle_color(d_val: float) -> tuple[int, int, int]:
@@ -589,9 +587,6 @@ def _create_race_car_viser_server(
         wheel_fr.wxyz = tuple(float(x) for x in steer_rot.wxyz)
 
         spd = float(speed[frame_idx])
-        arrow_len = 0.06 + 0.14 * min(spd / max(speed.max(), 1e-6), 1.0)
-        tip = p + (rot @ np.array([arrow_len, 0.0, 0.0], dtype=np.float64)).astype(np.float32)
-        vel_arrow.points = np.array([[p, tip]], dtype=np.float32)
 
         body_handle.color = _throttle_color(float(throttle[frame_idx]))
 
@@ -618,6 +613,11 @@ def _create_race_car_viser_server(
         callbacks.append(update_chase_camera)
     else:
         _frame_overview_camera(server, pos)
+
+    if controls == "manual":
+        from examples.plotting_viser import AnimatedServerHandle
+
+        return AnimatedServerHandle(server=server, traj_time=t_arr, update_callbacks=callbacks)
 
     add_animation_controls(server, t_arr, callbacks, loop=loop_animation)
 
@@ -656,8 +656,12 @@ def create_race_car_viser_server(
     trim_warmup: bool = True,
     distance_marker_step: float | str | None = "auto",
     title: str = "Race Car",
-) -> "viser.ViserServer":
-    """Interactive 3D lap replay: track mesh, speed-coloured trail, and posed car."""
+    controls: str = "gui",
+):
+    """Interactive 3D lap replay: track mesh, speed-coloured trail, and posed car.
+
+    Returns a ``ViserServer``, or an ``AnimatedServerHandle`` when ``controls="manual"``.
+    """
     return _create_race_car_viser_server(
         results,
         simX=simX,
@@ -669,6 +673,7 @@ def create_race_car_viser_server(
         distance_marker_step=distance_marker_step,
         chase_camera=False,
         title=title,
+        controls=controls,
     )
 
 
