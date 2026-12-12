@@ -32,6 +32,7 @@ Usage::
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 
@@ -330,9 +331,9 @@ def prepare_rocket_results_for_viser(results) -> None:
 # ── DEM overlay for an existing Viser server ─────────────────────────────────
 
 
-def add_terrain(server: viser.ViserServer) -> None:
+def add_terrain(server: viser.ViserServer, placement: DemPlacement = DEM_PLACEMENT) -> None:
     """Overlay the DEM patch and a landing-target summary onto ``server``."""
-    add_dem_terrain(server, placement=DEM_PLACEMENT, shading=DEM_SHADING, scene_scale=SCENE_SCALE)
+    add_dem_terrain(server, placement=placement, shading=DEM_SHADING, scene_scale=SCENE_SCALE)
     with server.gui.add_folder("Info"):
         server.gui.add_markdown(
             f"**Landing target**  \n"
@@ -354,6 +355,46 @@ if __name__ == "__main__":
 
     converged = getattr(result, "converged", "?")
     print(f"  converged: {converged}")
+
+    # ``--export-viser [PATH]`` writes the docs home-page recording instead of serving.
+    from examples._viser_embed_export import (
+        default_recording_path,
+        export_handle_and_exit,
+        parse_export_viser_path,
+        set_initial_camera_look_at_trajectory,
+    )
+
+    export_path = parse_export_viser_path(default_output=default_recording_path("6DoF_pdg_dem"))
+    if export_path is not None:
+        handle = create_animated_plotting_server(
+            result,
+            thrust_key="thrust",
+            thrust_style="plume",
+            thrust_scale=0.4,
+            thrust_plume_half_angle_deg=14.0,
+            thrust_plume_color=(255, 130, 50),
+            thrust_plume_opacity=0.5,
+            thrust_remap_world_to_viser=False,
+            show_grid=False,
+            controls="manual",
+        )
+        # The full 2048² DEM mesh would make a 100+ MB recording; a coarser
+        # lattice keeps the embed small (center pixel re-pinned for this grid).
+        export_grid = 256
+        add_terrain(
+            handle.server,
+            dataclasses.replace(
+                DEM_PLACEMENT,
+                grid=export_grid,
+                origin_m=(0.0, 0.0, Z_OFFSET + dem_center_norm(export_grid) * ELEV_SCALE),
+            ),
+        )
+        set_initial_camera_look_at_trajectory(
+            handle.server,
+            np.asarray(result.trajectory["position"]),
+            eye_offset=(11.0, -9.0, 5.0),
+        )
+        export_handle_and_exit(handle, export_path)
 
     # Animated trajectory server with body-frame attitude and thrust plume
     traj_server = create_animated_plotting_server(
