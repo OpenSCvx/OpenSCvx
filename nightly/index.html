@@ -12497,21 +12497,18 @@
     
   
 
-
-
-
 <section class="osc-home-dropin osc-home-viser" aria-labelledby="osc-home-viser-title">
   <div class="osc-home-dropin__inner md-typeset">
     <h2 id="osc-home-viser-title" class="osc-home-dropin__title">Trajectory Previews</h2>
     <p class="osc-home-dropin__lede">Click. Drag. Zoom.</p>
     <div class="osc-home-viser__grid">
-      <div class="osc-home-viser__cell" role="group" aria-labelledby="osc-home-viser-drone-label">
-        <!-- <div id="osc-home-viser-drone-label" class="osc-home-viser__caption">Drone racing</div> -->
+      
+      <div class="osc-home-viser__cell" role="group" aria-label="Drone racing">
         <div class="osc-home-viser__plot">
           <div class="osc-home-viser__iframe-shell">
             <iframe
               class="osc-home-viser__iframe"
-              src="assets/viser-client/index.html?playbackPath=/OpenSCvx/latest/assets/viser-recordings/drone_racing.viser"
+              src="assets/viser-client/embed.html?playbackPath=/OpenSCvx/latest/assets/viser-recordings/drone_racing.viser"
               title="Drone racing — embedded Viser playback"
               loading="eager"
               referrerpolicy="strict-origin-when-cross-origin"
@@ -12519,20 +12516,17 @@
             ></iframe>
           </div>
           <p class="osc-home-viser__example-link-row">
-            <a href="Examples/drone/drone_racing/" class="osc-home-viser__example-link">
-              Drone Racing Example
-            </a>
+            <a href="Examples/drone/drone_racing/" class="osc-home-viser__example-link">Drone Racing Example</a>
           </p>
         </div>
       </div>
-
-      <div class="osc-home-viser__cell" role="group" aria-labelledby="osc-home-viser-franka-label">
-        <!-- <div id="osc-home-viser-franka-label" class="osc-home-viser__caption">Franka FR3 pick &amp; place</div> -->
+      
+      <div class="osc-home-viser__cell" role="group" aria-label="Franka FR3 pick and place">
         <div class="osc-home-viser__plot">
           <div class="osc-home-viser__iframe-shell">
             <iframe
               class="osc-home-viser__iframe"
-              src="assets/viser-client/index.html?playbackPath=/OpenSCvx/latest/assets/viser-recordings/franka_fr3v2_pick_place.viser"
+              src="assets/viser-client/embed.html?playbackPath=/OpenSCvx/latest/assets/viser-recordings/franka_fr3v2_pick_place.viser"
               title="Franka FR3 pick and place — embedded Viser playback"
               loading="lazy"
               referrerpolicy="strict-origin-when-cross-origin"
@@ -12540,12 +12534,83 @@
             ></iframe>
           </div>
           <p class="osc-home-viser__example-link-row">
-            <a href="Examples/arm/franka_fr3v2_pick_place/" class="osc-home-viser__example-link">
-              Franka FR3 Pick &amp; Place Example
-            </a>
+            <a href="Examples/arm/franka_fr3v2_pick_place/" class="osc-home-viser__example-link">Franka FR3 Pick &amp; Place Example</a>
           </p>
         </div>
       </div>
+      
+      <div class="osc-home-viser__cell" role="group" aria-label="Race car minimum lap time">
+        <div class="osc-home-viser__plot">
+          <div class="osc-home-viser__iframe-shell">
+            <iframe
+              class="osc-home-viser__iframe"
+              src="assets/viser-client/embed.html?playbackPath=/OpenSCvx/latest/assets/viser-recordings/race_car.viser"
+              title="Race car minimum lap time — embedded Viser playback"
+              loading="lazy"
+              referrerpolicy="strict-origin-when-cross-origin"
+              allowfullscreen
+            ></iframe>
+          </div>
+          <p class="osc-home-viser__example-link-row">
+            <a href="Examples/car/racing/race_car_openscvx/" class="osc-home-viser__example-link">Race Car Minimum Lap Time Example</a>
+          </p>
+        </div>
+      </div>
+      
+      <div class="osc-home-viser__cell" role="group" aria-label="6-DoF powered descent onto terrain">
+        <div class="osc-home-viser__plot">
+          <div class="osc-home-viser__iframe-shell">
+            <iframe
+              class="osc-home-viser__iframe"
+              src="assets/viser-client/embed.html?playbackPath=/OpenSCvx/latest/assets/viser-recordings/6DoF_pdg_dem.viser"
+              title="6-DoF powered descent onto terrain — embedded Viser playback"
+              loading="lazy"
+              referrerpolicy="strict-origin-when-cross-origin"
+              allowfullscreen
+            ></iframe>
+          </div>
+          <p class="osc-home-viser__example-link-row">
+            <a href="Examples/rocket/senss/6DoF_pdg_dem_static/" class="osc-home-viser__example-link">6-DoF Powered Descent (Terrain) Example</a>
+          </p>
+        </div>
+      </div>
+      
+      <div class="osc-home-viser__cell" role="group" aria-label="Triple cartpole swing-up (MuJoCo MJX)">
+        <div class="osc-home-viser__plot">
+          <div class="osc-home-viser__iframe-shell">
+            <iframe
+              class="osc-home-viser__iframe"
+              src="assets/viser-client/embed.html?playbackPath=/OpenSCvx/latest/assets/viser-recordings/triple_cartpole_mjx.viser"
+              title="Triple cartpole swing-up (MuJoCo MJX) — embedded Viser playback"
+              loading="lazy"
+              referrerpolicy="strict-origin-when-cross-origin"
+              allowfullscreen
+            ></iframe>
+          </div>
+          <p class="osc-home-viser__example-link-row">
+            <a href="Examples/mjx/triple_cartpole_mjx/" class="osc-home-viser__example-link">Triple Cartpole Swing-Up (MJX) Example</a>
+          </p>
+        </div>
+      </div>
+      
+      <div class="osc-home-viser__cell" role="group" aria-label="Quadrotor tracing the OpenSCvx logo">
+        <div class="osc-home-viser__plot">
+          <div class="osc-home-viser__iframe-shell">
+            <iframe
+              class="osc-home-viser__iframe"
+              src="assets/viser-client/embed.html?playbackPath=/OpenSCvx/latest/assets/viser-recordings/openscvx_logo.viser"
+              title="Quadrotor tracing the OpenSCvx logo — embedded Viser playback"
+              loading="lazy"
+              referrerpolicy="strict-origin-when-cross-origin"
+              allowfullscreen
+            ></iframe>
+          </div>
+          <p class="osc-home-viser__example-link-row">
+            <a href="Examples/drone/openscvx_logo/" class="osc-home-viser__example-link">OpenSCvx Logo Tracing Example</a>
+          </p>
+        </div>
+      </div>
+      
     </div>
   </div>
 </section>
