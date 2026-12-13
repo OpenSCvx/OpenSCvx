@@ -2,24 +2,15 @@
   Embedded Viser playback (static client + .viser recordings). See
   https://viser.studio/main/embedded_visualizations/
 
-  The Viser client resolves ``playbackPath`` relative to ``viser-client/index.html``, so we must
-  not use MkDocs' ``| url`` filter for recordings (it emits paths relative to the *docs* page, e.g.
-  ``assets/...``, which become ``.../viser-client/assets/...`` and 404). Use a **root-absolute** path
-  derived from ``config.site_url`` instead (e.g. ``/OpenSCvx/assets/viser-recordings/...``).
+  Embeds load ``viser-client/embed.html``, which fetches the shared ``index.html`` client from one
+  URL so the browser downloads it once for all viewers (``index.html?playbackPath=...`` differs per
+  viewer and would never be shared).
+
+  ``playbackPath`` is given **relative to embed.html** (``../viser-recordings/<name>.viser``) and
+  embed.html resolves it against its own location. Do not derive it from ``config.site_url``: the
+  mike plugin's ``canonical_version`` points site_url at ``latest/``, so every deployed version
+  (e.g. ``nightly/``) would fetch recordings from the latest *release* instead of itself.
 -#}
-{% set _su = (config.site_url or "") %}
-{% set _osc_prefix = "" %}
-{% if _su and "://" in _su %}
-  {% set _hostpath = _su.split("://", 1)[1] %}
-  {% if "/" in _hostpath %}
-    {% set _tail = _hostpath.split("/", 1)[1].rstrip("/") %}
-    {% if _tail %}
-      {% set _osc_prefix = "/" + _tail %}
-    {% endif %}
-  {% endif %}
-{% endif %}
-{#- ``embed.html`` fetches the shared ``index.html`` client from one URL so the browser downloads it
-    once for all viewers (``index.html?playbackPath=...`` differs per viewer and is never shared). -#}
 {% set osc_viser_client = ('assets/viser-client/embed.html') | url %}
 {#- (recording file stem, iframe title, example page, link text) -#}
 {% set osc_viser_embeds = [
@@ -41,7 +32,7 @@
           <div class="osc-home-viser__iframe-shell">
             <iframe
               class="osc-home-viser__iframe"
-              src="{{ osc_viser_client }}?playbackPath={{ _osc_prefix }}/assets/viser-recordings/{{ stem }}.viser"
+              src="{{ osc_viser_client }}?playbackPath=../viser-recordings/{{ stem }}.viser"
               title="{{ title }} — embedded Viser playback"
               loading="{{ 'eager' if loop.first else 'lazy' }}"
               referrerpolicy="strict-origin-when-cross-origin"
