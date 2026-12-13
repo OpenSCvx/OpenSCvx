@@ -12,9 +12,19 @@
       once per viewer. This page instead fetches ``index.html`` from one query-free URL (one
       download, then served from the HTTP cache) and writes it into this document. The URL
       bar still carries ``?playbackPath=...``, which is where the client reads it from.
+
+      A relative ``playbackPath`` (e.g. ``../viser-recordings/x.viser``) is resolved against this
+      page first, so embeds work under any deployed version prefix (``/OpenSCvx/nightly/``,
+      ``/OpenSCvx/v0.6.0/``, ...) without knowing it.
     -->
     <script>
       (async () => {
+        const params = new URLSearchParams(location.search);
+        const playback = params.get("playbackPath");
+        if (playback && !playback.startsWith("/") && !/^[a-z]+:/i.test(playback)) {
+          params.set("playbackPath", new URL(playback, location.href).pathname);
+          history.replaceState(null, "", location.pathname + "?" + params.toString());
+        }
         const client = new URL("index.html", location.href);
         try {
           const res = await fetch(client, { credentials: "same-origin" });
