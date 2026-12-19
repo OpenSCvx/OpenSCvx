@@ -25,6 +25,162 @@
           params.set("playbackPath", new URL(playback, location.href).pathname);
           history.replaceState(null, "", location.pathname + "?" + params.toString());
         }
+        // Optional ``?pip=<json>``: picture-in-picture camera views drawn over the 3D viewer
+        // (written by ``export_sensor_pip_json`` next to the recording). Resolved like
+        // ``playbackPath`` before the URL is rewritten.
+        const pipParam = params.get("pip");
+        const pipUrl = pipParam ? new URL(pipParam, location.href) : null;
+        const pipData = pipUrl
+          ? fetch(pipUrl, { credentials: "same-origin" })
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+        // Draws one inset per camera, following the player's clock: the playback bar's first
+        // <input> is the time readout in seconds, and keyframe k plays at k / fps.
+        const mountPip = async () => {
+          const data = await pipData;
+          if (!data || !data.cameras || !data.cameras.length) return;
+          const CORNER = 6; // inset corner radius, CSS px
+          const style = document.createElement("style");
+          style.textContent = `
+            .osc-pip { position: fixed; z-index: 10;
+              display: flex; justify-content: space-between; pointer-events: none; }
+            .osc-pip canvas { width: min(31vh, 30vw); height: min(31vh, 30vw);
+              border-radius: ${CORNER}px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55); }`;
+          document.head.appendChild(style);
+          const wrap = document.createElement("div");
+          wrap.className = "osc-pip";
+          wrap.setAttribute("aria-hidden", "true");
+          const rgb = (c, a = 1) => `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${a})`;
+          const insets = data.cameras.map((cam) => {
+            const canvas = document.createElement("canvas");
+            wrap.appendChild(canvas);
+            return { cam, canvas, ctx: canvas.getContext("2d") };
+          });
+          document.body.appendChild(wrap);
+          // Keep the insets inside the visible, rounded tile. The home page hides Viser's title
+          // bar by shifting the iframe up inside a rounded shell; measure that (same origin) instead
+          // of assuming a height. Opened on its own, just clear the title bar.
+          const place = () => {
+            let top = 56;
+            let side = 8;
+            const frame = window.frameElement;
+            const shell = frame && frame.parentElement;
+            if (shell) {
+              const hidden = shell.getBoundingClientRect().top - frame.getBoundingClientRect().top;
+              const radius = parseFloat(getComputedStyle(shell).borderTopLeftRadius) || 0;
+              // Clear the corner arc: an inset corner at distance d from both edges stays visible
+              // when d >= r (1 - 1/sqrt 2); pad that a little.
+              side = Math.ceil(radius * 0.3) + 6;
+              top = Math.max(0, hidden) + side;
+            }
+            wrap.style.top = `${top}px`;
+            wrap.style.left = wrap.style.right = `${side}px`;
+          };
+          place();
+          addEventListener("resize", place);
+          const timeInput = () => document.querySelector("input");
+          let lastKey = "";
+          const draw = (k) => {
+            for (const { cam, canvas, ctx } of insets) {
+              const dpr = window.devicePixelRatio || 1;
+              const size = Math.round(canvas.clientWidth * dpr);
+              if (!size) continue;
+              if (canvas.width !== size) canvas.width = canvas.height = size;
+              const s = size / (2 * 1.35 * cam.fov); // image-plane units -> pixels
+              const cx = size / 2;
+              const cy = size / 2 + 4 * dpr;
+              const px = (uv) => [cx + uv[0] * s, cy + uv[1] * s];
+              // Rounded like the canvas's CSS border-radius, so the border is not clipped at corners.
+              const radius = CORNER * dpr;
+              const edge = 0.75 * dpr; // half the border width, keeps the stroke inside the canvas
+              ctx.clearRect(0, 0, size, size);
+              ctx.beginPath();
+              ctx.roundRect(edge, edge, size - 2 * edge, size - 2 * edge, radius - edge);
+              ctx.fillStyle = "rgba(6, 8, 12, 0.86)";
+              ctx.fill();
+              ctx.strokeStyle = rgb(cam.color, 0.9);
+              ctx.lineWidth = 2 * edge;
+              ctx.stroke();
+              // Crosshair and FOV boundary.
+              ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+              ctx.lineWidth = 1 * dpr;
+              ctx.beginPath();
+              ctx.moveTo(cx - cam.fov * s, cy);
+              ctx.lineTo(cx + cam.fov * s, cy);
+              ctx.moveTo(cx, cy - cam.fov * s);
+              ctx.lineTo(cx, cy + cam.fov * s);
+              ctx.stroke();
+              ctx.strokeStyle = rgb(cam.color, 0.85);
+              ctx.lineWidth = 1.5 * dpr;
+              ctx.beginPath();
+              ctx.arc(cx, cy, cam.fov * s, 0, 2 * Math.PI);
+              ctx.stroke();
+              // Targets, last first so the primary one (the subject) is drawn on top.
+              for (let ti = cam.targets.length - 1; ti >= 0; ti--) {
+                const tgt = cam.targets[ti];
+                const primary = ti === 0;
+                if (primary) {
+                  ctx.strokeStyle = rgb(tgt.color, 0.5);
+                  ctx.lineWidth = 1.25 * dpr;
+                  ctx.beginPath();
+                  let pen = false;
+                  for (let j = Math.max(0, k - 30); j <= k; j++) {
+                    const uv = tgt.uv[j];
+                    if (!uv) { pen = false; continue; }
+                    const [x, y] = px(uv);
+                    pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+                    pen = true;
+                  }
+                  ctx.stroke();
+                }
+                // Extended subject (e.g. an ellipsoid): its projected outline, flat [u0, v0, u1, ...].
+                const outline = tgt.outline && tgt.outline[k];
+                if (outline) {
+                  ctx.beginPath();
+                  for (let j = 0; j < outline.length; j += 2) {
+                    const [x, y] = px([outline[j], outline[j + 1]]);
+                    j ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+                  }
+                  ctx.closePath();
+                  ctx.fillStyle = rgb(tgt.color, 0.3);
+                  ctx.fill();
+                  ctx.strokeStyle = rgb(tgt.color, 0.95);
+                  ctx.lineWidth = 1.25 * dpr;
+                  ctx.stroke();
+                }
+                const uv = tgt.uv[k];
+                if (!uv) continue;
+                const [x, y] = px(uv);
+                ctx.beginPath();
+                ctx.arc(x, y, (primary ? 3.2 : 2.4) * dpr, 0, 2 * Math.PI);
+                if (primary) {
+                  ctx.fillStyle = rgb(tgt.color);
+                  ctx.fill();
+                } else {
+                  ctx.strokeStyle = rgb(tgt.color);
+                  ctx.lineWidth = 1.5 * dpr;
+                  ctx.stroke();
+                }
+              }
+              ctx.fillStyle = rgb(cam.color);
+              ctx.font = `600 ${Math.max(9, Math.round(size / dpr / 11)) * dpr}px system-ui, sans-serif`;
+              ctx.textBaseline = "top";
+              ctx.fillText(cam.label, 6 * dpr, 5 * dpr);
+            }
+          };
+          const tick = () => {
+            const t = parseFloat(timeInput()?.value);
+            const k = Math.min(data.frames - 1, Math.max(0, Math.floor((t || 0) * data.fps + 1e-6)));
+            const key = `${k}:${insets[0].canvas.clientWidth}`;
+            if (key !== lastKey) {
+              lastKey = key;
+              draw(k);
+            }
+            requestAnimationFrame(tick);
+          };
+          tick();
+        };
         const client = new URL("index.html", location.href);
         try {
           const res = await fetch(client, { credentials: "same-origin" });
@@ -33,6 +189,7 @@
           document.open();
           document.write(html);
           document.close();
+          mountPip();
         } catch (err) {
           // Fall back to loading the client directly (works, just without the shared cache).
           console.warn("Viser embed wrapper: falling back to direct load", err);

@@ -113,6 +113,140 @@ def set_initial_camera_look_at_trajectory(
     server.initial_camera.up = (0.0, 0.0, 1.0)
 
 
+def keyframe_indices(n_frames: int, max_keyframes: int) -> np.ndarray:
+    """Trajectory indices recorded as keyframes (keyframe ``k`` plays at ``k / fps`` seconds)."""
+    n_frames = int(n_frames)
+    if n_frames < 1:
+        raise ValueError("n_frames must be >= 1")
+    if n_frames <= max_keyframes:
+        return np.arange(n_frames, dtype=int)
+    return np.linspace(0, n_frames - 1, max_keyframes, dtype=int)
+
+
+def _quat_wxyz_to_dcm(q: np.ndarray) -> np.ndarray:
+    w, x, y, z = np.asarray(q, dtype=np.float64) / np.linalg.norm(q)
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def _fibonacci_sphere(n: int) -> np.ndarray:
+    k = np.arange(n) + 0.5
+    z = 1.0 - 2.0 * k / n
+    r = np.sqrt(1.0 - z * z)
+    phi = np.pi * (3.0 - np.sqrt(5.0)) * k
+    return np.stack([r * np.cos(phi), r * np.sin(phi), z], axis=1)
+
+
+_SPHERE_SAMPLES = _fibonacci_sphere(160)
+
+
+def _convex_hull_2d(pts: np.ndarray) -> np.ndarray:
+    """Counter-clockwise convex hull (Andrew's monotone chain) of ``(M, 2)`` points."""
+    pts = pts[np.lexsort((pts[:, 1], pts[:, 0]))]
+
+    def half(seq):
+        out = []
+        for p in seq:
+            while len(out) >= 2:
+                a, b = out[-1] - out[-2], p - out[-2]
+                if a[0] * b[1] - a[1] * b[0] > 0:
+                    break
+                out.pop()
+            out.append(p)
+        return out[:-1]
+
+    return np.array(half(pts) + half(pts[::-1]))
+
+
+def thin_trajectory(results, max_samples: int = 800) -> None:
+    """Uniformly subsample ``results.trajectory`` in place (keeps both endpoints).
+
+    Recordings resend each animated trail's points at every keyframe, so a dense
+    propagated trajectory makes the ``.viser`` file needlessly large.
+    """
+    n = len(np.asarray(results.trajectory["time"]))
+    keep = np.unique(np.linspace(0, n - 1, min(n, max_samples)).astype(int))
+    results.trajectory = {k: np.asarray(v)[keep] for k, v in results.trajectory.items()}
+
+
+def export_sensor_pip_json(
+    output_path: str | Path,
+    cameras: list[dict],
+    *,
+    n_frames: int,
+    fps: float = 24.0,
+    max_keyframes: int = 80,
+) -> Path:
+    """Write picture-in-picture camera views to pair with a ``.viser`` recording.
+
+    ``viser-client/embed.html?pip=<this file>`` draws one inset per camera over the
+    3D viewer, synced to the player's clock. Pass the same ``n_frames`` / ``fps`` /
+    ``max_keyframes`` as :func:`export_animated_viser_recording` so inset frame ``k``
+    lines up with recording keyframe ``k``.
+
+    Each camera dict holds ``label``, ``color`` (RGB 0-255), ``positions`` (N, 3),
+    ``attitudes`` (N, 4, wxyz body-to-world), ``R_sb`` (body-to-sensor; boresight is
+    sensor +z), ``fov`` (image-plane half-width of the FOV, ``tan(half-angle)``), and
+    ``targets``: a list of ``{"label", "color", "positions" (N, 3) or (3,)}``.
+    Targets are stored in normalized image coordinates ``(x/z, y/z)``, or ``null``
+    when behind the camera. A target with ``"shape": L`` (``(3, 3)`` or ``(N, 3, 3)``)
+    is the ellipsoid ``{p + L v : |v| <= 1}`` and also gets its image-plane outline
+    (the convex hull of projected surface samples), or ``null`` when any of it is
+    behind the camera.
+    """
+    import json
+
+    idx = keyframe_indices(n_frames, max_keyframes)
+    out_cams = []
+    for cam in cameras:
+        pos = np.asarray(cam["positions"], dtype=np.float64)
+        att = np.asarray(cam["attitudes"], dtype=np.float64)
+        R_sb = np.asarray(cam["R_sb"], dtype=np.float64)
+        targets = []
+        for tgt in cam["targets"]:
+            tp = np.asarray(tgt["positions"], dtype=np.float64)
+            shape = None if tgt.get("shape") is None else np.asarray(tgt["shape"], np.float64)
+            uv, outline = [], []
+            for fi in idx:
+                p_world = tp if tp.ndim == 1 else tp[fi]
+                R_ws = R_sb @ _quat_wxyz_to_dcm(att[fi]).T  # world -> sensor
+                p_s = R_ws @ (p_world - pos[fi])
+                uv.append(
+                    None
+                    if p_s[2] <= 1e-6
+                    else [round(float(p_s[0] / p_s[2]), 5), round(float(p_s[1] / p_s[2]), 5)]
+                )
+                if shape is not None:
+                    L = shape if shape.ndim == 2 else shape[fi]
+                    surf = p_s + _SPHERE_SAMPLES @ (R_ws @ L).T
+                    if np.any(surf[:, 2] <= 1e-6):
+                        outline.append(None)
+                    else:
+                        hull = _convex_hull_2d(surf[:, :2] / surf[:, 2:3])
+                        outline.append([round(float(c), 4) for c in hull.reshape(-1)])
+            entry = {"label": tgt["label"], "color": list(tgt["color"]), "uv": uv}
+            if shape is not None:
+                entry["outline"] = outline
+            targets.append(entry)
+        out_cams.append(
+            {
+                "label": cam["label"],
+                "color": list(cam["color"]),
+                "fov": float(cam["fov"]),
+                "targets": targets,
+            }
+        )
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"fps": float(fps), "frames": len(idx), "cameras": out_cams}))
+    return path
+
+
 def export_animated_viser_recording(
     server,
     *,
@@ -136,13 +270,7 @@ def export_animated_viser_recording(
             frame instead of rewriting ``.vertices`` so recordings stay small even at
             higher keyframe counts.
     """
-    n_frames = int(n_frames)
-    if n_frames < 1:
-        raise ValueError("n_frames must be >= 1")
-    if n_frames <= max_keyframes:
-        frame_indices = np.arange(n_frames, dtype=int)
-    else:
-        frame_indices = np.linspace(0, n_frames - 1, max_keyframes, dtype=int)
+    frame_indices = keyframe_indices(n_frames, max_keyframes)
     serializer = server.get_scene_serializer()
     dt = 1.0 / float(fps)
     for fi in frame_indices:

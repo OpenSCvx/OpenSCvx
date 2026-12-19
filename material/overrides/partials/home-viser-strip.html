@@ -12,27 +12,30 @@
   (e.g. ``nightly/``) would fetch recordings from the latest *release* instead of itself.
 -#}
 {% set osc_viser_client = ('assets/viser-client/embed.html') | url %}
-{#- (recording file stem, iframe title, example page, link text) -#}
+{#- (recording file stem, iframe title, example page, link text, has camera insets). With insets,
+    embed.html also draws picture-in-picture camera views from viser-recordings/<stem>.pip.json
+    (written next to the recording by the example's --export-viser). -#}
 {% set osc_viser_embeds = [
-  ("drone_racing", "Drone racing", "Examples/drone/drone_racing/", "Drone Racing Example"),
-  ("franka_fr3v2_pick_place", "Franka FR3 pick and place", "Examples/arm/franka_fr3v2_pick_place/", "Franka FR3 Pick &amp; Place Example"),
-  ("race_car", "Race car minimum lap time", "Examples/car/racing/race_car_openscvx/", "Race Car Minimum Lap Time Example"),
-  ("6DoF_pdg_dem", "6-DoF powered descent onto terrain", "Examples/rocket/senss/6DoF_pdg_dem_static/", "6-DoF Powered Descent (Terrain) Example"),
-  ("triple_cartpole_mjx", "Triple cartpole swing-up (MuJoCo MJX)", "Examples/mjx/triple_cartpole_mjx/", "Triple Cartpole Swing-Up (MJX) Example"),
-  ("openscvx_logo", "Quadrotor tracing the OpenSCvx logo", "Examples/drone/openscvx_logo/", "OpenSCvx Logo Tracing Example"),
+  ("franka_fr3v2_pick_place", "Franka FR3 pick and place", "Examples/arm/franka_fr3v2_pick_place/", "Franka FR3 Pick &amp; Place Example", false),
+  ("race_car", "Race car minimum lap time", "Examples/car/racing/race_car_openscvx/", "Race Car Minimum Lap Time Example", false),
+  ("6DoF_pdg_dem", "6-DoF powered descent onto terrain", "Examples/rocket/senss/6DoF_pdg_dem_static/", "6-DoF Powered Descent (Terrain) Example", false),
+  ("triple_cartpole_mjx", "Triple cartpole swing-up (MuJoCo MJX)", "Examples/mjx/triple_cartpole_mjx/", "Triple Cartpole Swing-Up (MJX) Example", false),
+  ("openscvx_logo", "Quadrotor tracing the OpenSCvx logo", "Examples/drone/openscvx_logo/", "OpenSCvx Logo Tracing Example", false),
+  ("dual_deputy_inspection_cw", "Dual-deputy spacecraft inspection with camera views", "Examples/spacecraft/dual_deputy_inspection_cw/", "Dual-Deputy Inspection (CW) Example", true),
+  ("cinema_vp_ellipsoid_2norm", "Cinematic viewpoint planning with camera view", "Examples/drone/cinema_vp_ellipsoid_2norm/", "Cinematic Viewpoint Planning (Ellipsoid) Example", true),
 ] %}
 <section class="osc-home-dropin osc-home-viser" aria-labelledby="osc-home-viser-title">
   <div class="osc-home-dropin__inner md-typeset">
     <h2 id="osc-home-viser-title" class="osc-home-dropin__title">Trajectory Previews</h2>
     <p class="osc-home-dropin__lede">Click. Drag. Zoom.</p>
     <div class="osc-home-viser__grid">
-      {% for stem, title, page, link_text in osc_viser_embeds %}
+      {% for stem, title, page, link_text, pip in osc_viser_embeds %}
       <div class="osc-home-viser__cell" role="group" aria-label="{{ title }}">
         <div class="osc-home-viser__plot">
           <div class="osc-home-viser__iframe-shell">
             <iframe
               class="osc-home-viser__iframe"
-              src="{{ osc_viser_client }}?playbackPath=../viser-recordings/{{ stem }}.viser"
+              src="{{ osc_viser_client }}?playbackPath=../viser-recordings/{{ stem }}.viser{% if pip %}&amp;pip=../viser-recordings/{{ stem }}.pip.json{% endif %}"
               title="{{ title }} — embedded Viser playback"
               loading="{{ 'eager' if loop.first else 'lazy' }}"
               referrerpolicy="strict-origin-when-cross-origin"

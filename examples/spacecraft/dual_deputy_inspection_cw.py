@@ -5,7 +5,8 @@ Two deputies inspect a non-maneuvering chief (CW origin) under:
 - Circular Earth-orbit Clohessy-Wiltshire translational dynamics
 - Impulsive body-frame delta-v at every node (RCS burns), rotated into CW
   via QDCM(q) so thruster directions follow attitude
-- Continuous reaction-wheel torque for full 6DoF attitude / FOV pointing
+- Continuous reaction-wheel torque for full 6DoF attitude / FOV pointing,
+  with an accumulated ‖τ‖² effort cost so unused FOV slack cannot chatter
 - Thin annular keep-in band about the chief (min / max range)
 - Collinearity of the two deputies with the chief (symbolic cross product)
 - Opposite-side constraint so the formation stays dual-sided
@@ -80,7 +81,7 @@ CVXPyPTRSolver.create_variables = _create_variables_dense
 # =============================================================================
 
 N = 30
-total_time = 3000.0  # Fixed horizon [s] (~0.44 of an ISS orbital period)
+total_time = 1000.0  # Fixed horizon [s] (~0.44 of an ISS orbital period)
 
 # Circular LEO (ISS-like) so CW is valid — matches proxops_cw.py
 mu = 3.986004418e14  # Earth gravitational parameter [m^3/s^2]
@@ -95,8 +96,10 @@ eps_colinear = 75.0  # ‖r1 × r2‖ tolerance [m^2]; slightly loose for a long
 dv_max = 0.5  # Per-axis body-frame impulsive delta-v bound [m/s]
 cost_ub = 30.0  # Upper bound / minimize guess for total Δv [m/s]
 v_max = 2.0  # Relative velocity box [m/s]
-w_max = 0.5  # Angular rate box [rad/s]
-torque_max = 1.0  # Reaction-wheel torque box [N·m]
+# Look-at tracking of the hemisphere tour is ~3 mrad/s; keep a modest box so
+# unused FOV slack cannot be spent on attitude chatter.
+w_max = 0.05  # Angular rate box [rad/s]
+torque_max = 0.02  # Reaction-wheel torque box [N·m]
 J_b = jnp.array([1.0, 1.0, 1.0])  # Deputy inertia diagonal [kg·m^2]
 
 # Spherical uniform-sweep reference rates for deputy-1 axis n = r1/‖r1‖.
@@ -152,8 +155,33 @@ def _pointing_attitudes(positions: np.ndarray) -> np.ndarray:
         q_xyz = np.cross(b, a)
         q_w = np.sqrt(la.norm(a) ** 2 + la.norm(b) ** 2) + np.dot(a, b)
         q = np.hstack((q_w, q_xyz))
-        attitudes[k] = q / la.norm(q)
+        q = q / la.norm(q)
+        if k > 0 and np.dot(q, attitudes[k - 1]) < 0.0:
+            q = -q
+        attitudes[k] = q
     return attitudes
+
+
+def _body_rates_from_quats(quats: np.ndarray, dt: float) -> np.ndarray:
+    """Body rates from 2 q̇ = Ω(ω) q, after making consecutive quats continuous."""
+    q = np.asarray(quats, dtype=float).copy()
+    for k in range(1, len(q)):
+        if np.dot(q[k], q[k - 1]) < 0.0:
+            q[k] = -q[k]
+    q_dot = np.gradient(q, dt, axis=0)
+    w = np.zeros((len(q), 3))
+    for k, (qk, dqk) in enumerate(zip(q, q_dot)):
+        # ω = 2 q* ⊗ q̇  (vector part of the quaternion product)
+        qw, qx, qy, qz = qk
+        dw, dx, dy, dz = dqk
+        w[k] = 2.0 * np.array(
+            [
+                -qx * dw + qw * dx + qz * dy - qy * dz,
+                -qy * dw - qz * dx + qw * dy + qx * dz,
+                -qz * dw + qy * dx - qx * dy + qw * dz,
+            ]
+        )
+    return w
 
 
 def _great_circle_yz(n_nodes: int, radius: float, sweep_rad: float = 2.0 * np.pi) -> np.ndarray:
@@ -287,6 +315,15 @@ uniformity.final = [ox.Minimize(0.0)]
 uniformity.min = np.array([0.0])
 uniformity.max = np.array([10.0])
 
+# Accumulated RW effort ∫(‖τ1‖² + ‖τ2‖²) dt — torque is otherwise free
+# inside the box, which lets FOV slack become attitude chatter.
+rw_effort = ox.State("rw_effort", shape=(1,))
+rw_effort.initial = np.array([0.0])
+rw_effort.final = [ox.Minimize(0.0)]
+rw_effort.min = np.array([0.0])
+rw_effort.max = np.array([2.0])
+rw_effort.guess = np.zeros((N, 1))
+
 delta_v_1 = ox.Control(
     "delta_v_1",
     shape=(3,),
@@ -330,6 +367,7 @@ states = [
     view_azim,
     view_colat,
     uniformity,
+    rw_effort,
 ]
 controls = [delta_v_1, delta_v_2, torque_1, torque_2]
 
@@ -358,8 +396,8 @@ velocity_1.guess = vel1_guess
 velocity_2.guess = vel2_guess
 attitude_1.guess = att1_guess
 attitude_2.guess = att2_guess
-angular_velocity_1.guess = np.zeros((N, 3))
-angular_velocity_2.guess = np.zeros((N, 3))
+angular_velocity_1.guess = np.clip(_body_rates_from_quats(att1_guess, dt), -w_max, w_max)
+angular_velocity_2.guess = np.clip(_body_rates_from_quats(att2_guess, dt), -w_max, w_max)
 phi_guess = np.linspace(0.0, phi_sweep, N)
 theta_guess = np.linspace(theta_init, theta_final, N)
 view_azim.guess = phi_guess.reshape(-1, 1)
@@ -413,6 +451,7 @@ dynamics = {
     "view_azim": _phi_dot_1,
     "view_colat": _theta_dot_1,
     "uniformity": (_phi_err * _phi_err + _theta_err * _theta_err) / total_time,
+    "rw_effort": torque_1.T @ torque_1 + torque_2.T @ torque_2,
 }
 
 # Body-frame impulsive Δv → CW: QDCM(q) maps body → CW/LVLH (same convention
@@ -435,6 +474,7 @@ dynamics_discrete = {
     "view_azim": view_azim,
     "view_colat": view_colat,
     "uniformity": uniformity,
+    "rw_effort": rw_effort,
 }
 
 # =============================================================================
@@ -470,8 +510,8 @@ def g_vp(p_target_I, x_pos, x_quat):
 
 
 chief = np.zeros(3)
-constraints.append(ox.ctcs(g_vp(chief, position_1, attitude_1) <= 0.0))
-constraints.append(ox.ctcs(g_vp(chief, position_2, attitude_2) <= 0.0))
+constraints.append(ox.ctcs(1e2 * g_vp(chief, position_1, attitude_1) <= 0.0))
+constraints.append(ox.ctcs(1e2 * g_vp(chief, position_2, attitude_2) <= 0.0))
 
 for node in impulse_nodes:
     constraints.append((ox.linalg.Norm(delta_v_1) <= dv_max).convex().at([node]))
@@ -483,7 +523,7 @@ for node in impulse_nodes:
 
 time = ox.Time(
     initial=0.0,
-    final=total_time,
+    final=ox.Free(total_time),
     min=0.0,
     max=total_time,
     guess=np.linspace(0.0, total_time, N).reshape(-1, 1),
@@ -502,9 +542,8 @@ problem = Problem(
     algorithm={
         "lam_prox": 5e0,
         "lam_vc": 1e1,
-        "lam_cost": {"cost": 1e-1, "uniformity": 2.0},
+        "lam_cost": {"cost": 1e-1, "uniformity": 2.0, "rw_effort": 5e1},
         "autotuner": ox.ConstantProximalWeight(),
-        # "autotuner": ox.AugmentedLagrangian(eta_lambda=1e2),
     },
     discretizer={"diffrax_kwargs": {"atol": 1e-6, "rtol": 1e-6}},
 )
@@ -528,13 +567,27 @@ def _print_summary(results) -> None:
     unif_nodes = np.asarray(results.nodes["uniformity"], dtype=float).reshape(-1)
     dv1 = np.asarray(results.nodes["delta_v_1"], dtype=float)
     dv2 = np.asarray(results.nodes["delta_v_2"], dtype=float)
+    tau1 = np.asarray(results.nodes["torque_1"], dtype=float)
+    tau2 = np.asarray(results.nodes["torque_2"], dtype=float)
+    w1 = np.asarray(results.nodes["angular_velocity_1"], dtype=float)
+    w2 = np.asarray(results.nodes["angular_velocity_2"], dtype=float)
     pos1 = np.asarray(results.nodes["position_1"], dtype=float)
     pos2 = np.asarray(results.nodes["position_2"], dtype=float)
+    effort_nodes = np.asarray(results.nodes["rw_effort"], dtype=float).reshape(-1)
 
     print(f"Converged: {bool(results.converged)}")
     print(f"Final accumulated Δv (cost): {cost_nodes[-1]:.6e} m/s")
     print(f"Sum ‖Δv1‖ over nodes: {np.linalg.norm(dv1, axis=1).sum():.6e} m/s")
     print(f"Sum ‖Δv2‖ over nodes: {np.linalg.norm(dv2, axis=1).sum():.6e} m/s")
+    print(
+        f"RW effort ∫(‖τ1‖²+‖τ2‖²) dt: {effort_nodes[-1]:.6e} "
+        f"(max ‖τ1‖={np.linalg.norm(tau1, axis=1).max():.3e} N·m, "
+        f"max ‖τ2‖={np.linalg.norm(tau2, axis=1).max():.3e} N·m)"
+    )
+    print(
+        f"max ‖ω1‖: {np.linalg.norm(w1, axis=1).max():.4e} rad/s; "
+        f"max ‖ω2‖: {np.linalg.norm(w2, axis=1).max():.4e} rad/s"
+    )
     print(
         f"LoS azimuth φ: {azim_nodes[-1]:.3f} rad "
         f"({np.rad2deg(azim_nodes[-1]):.1f} deg) / target {np.rad2deg(phi_sweep):.1f} deg"
@@ -568,14 +621,32 @@ def _print_summary(results) -> None:
 
 
 if __name__ == "__main__":
+    # ``--export-viser [PATH]`` writes the docs home-page recording (plus the two
+    # deputies' camera views as picture-in-picture data) instead of serving.
+    from examples._viser_embed_export import (
+        default_recording_path,
+        export_handle_and_exit,
+        export_sensor_pip_json,
+        parse_export_viser_path,
+        set_initial_camera_look_at_trajectory,
+        thin_trajectory,
+    )
+
+    export_path = parse_export_viser_path(
+        default_output=default_recording_path("dual_deputy_inspection_cw")
+    )
+
     problem.initialize()
     results = problem.solve()
     results = problem.post_process()
     results.update(plotting_dict)
 
     _print_summary(results)
-    plot_states(results).show()
-    plot_controls(results).show()
+    if export_path is None:
+        plot_states(results).show()
+        plot_controls(results).show()
+    else:
+        thin_trajectory(results)  # keeps the docs recording small
 
     # Build deputy-1 scene without starting playback, then attach deputy 2 and
     # a shared diameter line before wiring the animation GUI.
@@ -587,7 +658,8 @@ if __name__ == "__main__":
         thrust_key="delta_v_1",
         show_viewcone=True,
         viewcone_scale=R_max,
-        show_control_norm_plot="delta_v_1",
+        # The GUI plot embeds plotly.js; leave it out of the docs recording.
+        show_control_norm_plot=None if export_path is not None else "delta_v_1",
         show_grid=False,
         target_radius=2.0,
         controls="manual",
@@ -661,6 +733,50 @@ if __name__ == "__main__":
         color=(80, 140, 200),
         opacity=0.08,
     )
+
+    if export_path is not None:
+        export_fps, export_keyframes = 24.0, 160
+        pos1_traj = np.asarray(results.trajectory["position_1"], dtype=np.float64)
+        att1_traj = np.asarray(results.trajectory["attitude_1"], dtype=np.float64)
+        fov = float(np.tan(np.pi / alpha_x))
+        deputy_1_color, deputy_2_color = (80, 200, 255), (255, 140, 40)
+        export_sensor_pip_json(
+            export_path.with_suffix(".pip.json"),
+            [
+                {
+                    "label": "Deputy 1 camera",
+                    "color": deputy_1_color,
+                    "positions": pos1_traj,
+                    "attitudes": att1_traj,
+                    "R_sb": R_sb,
+                    "fov": fov,
+                    "targets": [
+                        {"label": "Chief", "color": (240, 245, 255), "positions": chief},
+                        {"label": "Deputy 2", "color": deputy_2_color, "positions": pos2_traj},
+                    ],
+                },
+                {
+                    "label": "Deputy 2 camera",
+                    "color": deputy_2_color,
+                    "positions": pos2_traj,
+                    "attitudes": att2_traj,
+                    "R_sb": R_sb,
+                    "fov": fov,
+                    "targets": [
+                        {"label": "Chief", "color": (240, 245, 255), "positions": chief},
+                        {"label": "Deputy 1", "color": deputy_1_color, "positions": pos1_traj},
+                    ],
+                },
+            ],
+            n_frames=handle.n_frames,
+            fps=export_fps,
+            max_keyframes=export_keyframes,
+        )
+        set_initial_camera_look_at_trajectory(
+            handle.server, np.vstack([pos1_traj, pos2_traj]), eye_offset=(95.0, -120.0, 75.0)
+        )
+        handle.server.initial_camera.fov = float(np.deg2rad(50.0))
+        export_handle_and_exit(handle, export_path, fps=export_fps, max_keyframes=export_keyframes)
 
     add_animation_controls(
         handle.server,
