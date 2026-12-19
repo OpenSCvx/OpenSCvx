@@ -596,6 +596,56 @@ def test_norm_jax_l2_vector():
     assert result.shape == ()  # Should be scalar
 
 
+def test_norm_jax_l2_gradient_at_origin_is_finite():
+    """The 2-norm JVP must be finite at 0 so CTCS linearizations stay real."""
+    import jax
+    import jax.numpy as jnp
+
+    from openscvx.symbolic.expr import State
+    from openscvx.symbolic.lower import lower_to_jax
+
+    x = State("x", shape=(3,))
+    x._slice = slice(0, 3)
+
+    fn = lower_to_jax(Norm(x, ord=2))
+    f = lambda x_val: fn(x_val, None, None, None)
+
+    g0_rev = jax.grad(f)(jnp.zeros(3))
+    g0_fwd = jax.jacfwd(f)(jnp.zeros(3))
+    assert jnp.all(jnp.isfinite(g0_rev))
+    assert jnp.all(jnp.isfinite(g0_fwd))
+    assert jnp.allclose(g0_rev, 0.0, atol=1e-12)
+    assert jnp.allclose(g0_fwd, 0.0, atol=1e-12)
+
+    x_val = jnp.array([3.0, 4.0, 0.0])
+    expected = x_val / jnp.linalg.norm(x_val)
+    assert jnp.allclose(jax.grad(f)(x_val), expected, atol=1e-12)
+    assert jnp.allclose(jax.jacfwd(f)(x_val), expected, atol=1e-12)
+
+
+def test_norm_jax_matrix_2norm_matches_spectral_jvp():
+    """Matrix ``ord=2`` is spectral; do not replace its JVP with Frobenius."""
+    import jax
+    import jax.numpy as jnp
+
+    from openscvx.symbolic.expr import State
+    from openscvx.symbolic.lower import lower_to_jax
+
+    x = State("x", shape=(4, 4))
+    x._slice = slice(None)
+
+    fn = lower_to_jax(Norm(x, ord=2))
+    m = jnp.arange(16, dtype=jnp.float64).reshape(4, 4) + jnp.eye(4)
+
+    def f(v):
+        return fn(v, None, None, None)
+
+    assert jnp.allclose(f(m), jnp.linalg.norm(m, ord=2), atol=1e-12)
+    g = jax.jacfwd(f)(m)
+    g_ref = jax.jacfwd(lambda a: jnp.linalg.norm(a, ord=2))(m)
+    assert jnp.allclose(g, g_ref, atol=1e-10)
+
+
 def test_norm_jax_l1_vector():
     """Test JAX lowering of L1 norm of vector."""
     import jax.numpy as jnp

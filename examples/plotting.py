@@ -832,7 +832,12 @@ def _camera_poses_at_times(results, t_samples: np.ndarray) -> tuple[np.ndarray, 
     t_samples = np.asarray(t_samples, dtype=np.float64).flatten()
     t_ref = np.asarray(results.trajectory["time"], dtype=np.float64).flatten()
 
-    if _uses_manipulator_camera_pose(results):
+    pos_key = results.get("camera_position_key")
+    att_key = results.get("camera_attitude_key")
+    if pos_key is not None and att_key is not None:
+        cam_pos = np.asarray(results.trajectory[pos_key], dtype=np.float64)
+        cam_quat = np.asarray(results.trajectory[att_key], dtype=np.float64)
+    elif _uses_manipulator_camera_pose(results):
         cam_pos = np.asarray(results.trajectory["ee_position"], dtype=np.float64)
         cam_quat = _get_ee_quaternion_trajectory(results)
     else:
@@ -874,6 +879,516 @@ def _project_subjects_to_sensor(
     return subs_traj_sen
 
 
+def _world_radii_from_plotting(results) -> list[float] | None:
+    """World-frame obstacle radii from plotting data.
+
+    Viser ellipsoids store *inverse* semi-axes in ``obstacles_radii`` (same
+    convention as ``obstacle_avoidance``). Fall back to ``obstacle_radii`` if
+    present as plain scalars.
+    """
+    if "obstacles_centers" not in results:
+        return None
+    n = len(results["obstacles_centers"])
+    if "obstacle_radii" in results:
+        raw = results["obstacle_radii"]
+        return [float(np.asarray(r).reshape(-1)[0]) for r in raw]
+    if "obstacles_radii" not in results:
+        return [1.0] * n
+    out = []
+    for r in results["obstacles_radii"]:
+        inv = float(np.asarray(r).reshape(-1)[0])
+        out.append(1.0 / inv if abs(inv) > 1e-12 else 0.0)
+    return out
+
+
+def _project_fixed_points_to_sensor(
+    results, points_world: np.ndarray, t_samples: np.ndarray
+) -> np.ndarray:
+    """Project fixed world points into the sensor frame over time.
+
+    Returns ``(T, M, 3)`` with sensor-frame coordinates at each sample.
+    """
+    points_world = np.asarray(points_world, dtype=np.float64).reshape(-1, 3)
+    R_sb = np.asarray(results.plotting_data["R_sb"], dtype=np.float64)
+    cam_pos, cam_quat = _camera_poses_at_times(results, t_samples)
+    t_samples = np.asarray(t_samples, dtype=np.float64).flatten()
+    out = np.empty((len(t_samples), len(points_world), 3), dtype=np.float64)
+    for i in range(len(t_samples)):
+        r_ee = qdcm(cam_quat[i])
+        rel = points_world - cam_pos[i]
+        out[i] = (R_sb @ r_ee.T @ rel.T).T
+    return out
+
+
+def _obstacle_circle_xy(
+    center_sen: np.ndarray, radius: float, n: int = 48
+) -> tuple[np.ndarray, np.ndarray]:
+    """Perspective-project a sphere outline onto the image plane (empty if behind cam)."""
+    z = float(center_sen[2])
+    if z <= 1e-6:
+        return np.array([]), np.array([])
+    cx = float(center_sen[0] / z)
+    cy = float(center_sen[1] / z)
+    r_img = float(radius / z)
+    theta = np.linspace(0.0, 2.0 * np.pi, n)
+    return cx + r_img * np.cos(theta), cy + r_img * np.sin(theta)
+
+
+def _convex_hull_xy(xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Closed convex hull polyline of 2D points; empty if fewer than 3 points."""
+    xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
+    if xy.shape[0] < 3:
+        return np.array([]), np.array([])
+    # Deduplicate near-coincident projections
+    rounded = np.round(xy, decimals=8)
+    _, idx = np.unique(rounded, axis=0, return_index=True)
+    xy = xy[np.sort(idx)]
+    if xy.shape[0] < 3:
+        return np.array([]), np.array([])
+    try:
+        from scipy.spatial import ConvexHull
+
+        hull = ConvexHull(xy)
+        ordered = xy[hull.vertices]
+    except Exception:
+        # Fallback: angular sort about the centroid
+        c = xy.mean(axis=0)
+        order = np.argsort(np.arctan2(xy[:, 1] - c[1], xy[:, 0] - c[0]))
+        ordered = xy[order]
+    # Consistent start vertex (min polar angle) so filled polygons don't "spin" in animation
+    c = ordered.mean(axis=0)
+    start = int(np.argmin(np.arctan2(ordered[:, 1] - c[1], ordered[:, 0] - c[0])))
+    ordered = np.roll(ordered, -start, axis=0)
+    return np.append(ordered[:, 0], ordered[0, 0]), np.append(ordered[:, 1], ordered[0, 1])
+
+
+def _project_world_points_frame(
+    points_world: np.ndarray,
+    cam_pos: np.ndarray,
+    cam_quat: np.ndarray,
+    R_sb: np.ndarray,
+) -> np.ndarray:
+    """World points → sensor frame for a single camera pose. Returns (M, 3)."""
+    r_ee = qdcm(cam_quat)
+    rel = np.asarray(points_world, dtype=np.float64).reshape(-1, 3) - cam_pos
+    return (R_sb @ r_ee.T @ rel.T).T
+
+
+def _fibonacci_sphere(n: int) -> np.ndarray:
+    """Near-uniform unit-sphere samples, shape ``(n, 3)``."""
+    k = np.arange(n, dtype=np.float64)
+    z = 1.0 - 2.0 * (k + 0.5) / n
+    r = np.sqrt(np.maximum(0.0, 1.0 - z * z))
+    theta = np.pi * (1.0 + 5.0**0.5) * k
+    return np.column_stack([r * np.cos(theta), r * np.sin(theta), z])
+
+
+def _orthonormal_frame_continuous(
+    normal: np.ndarray, e1_state: list | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Orthonormal pair spanning the plane ⊥ ``normal``, continuous across frames."""
+    n = np.asarray(normal, dtype=np.float64)
+    n = n / max(float(np.linalg.norm(n)), 1e-15)
+    e1 = None
+    if e1_state is not None and e1_state[0] is not None:
+        e1 = e1_state[0] - n * float(n @ e1_state[0])
+        nrm = float(np.linalg.norm(e1))
+        e1 = e1 / nrm if nrm > 1e-8 else None
+    if e1 is None:
+        a = np.array([0.0, 0.0, 1.0]) if abs(n[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        e1 = np.cross(n, a)
+        e1 = e1 / float(np.linalg.norm(e1))
+    e2 = np.cross(n, e1)
+    if e1_state is not None:
+        e1_state[0] = e1
+    return e1, e2
+
+
+def _ellipsoid_limb_silhouette_xy(
+    mu: np.ndarray,
+    L: np.ndarray,
+    n_theta: int = 128,
+    e1_state: list | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Analytic perspective silhouette of ``E={μ+Lv:‖v‖₂≤1}`` from the sensor origin.
+
+    Limb condition ``∇φ · x = 0`` gives a circle on the unit sphere in ``v``, which
+    projects to a smooth closed image-plane curve. Requires the camera outside ``E``.
+    """
+    mu = np.asarray(mu, dtype=np.float64).reshape(3)
+    L = np.asarray(L, dtype=np.float64).reshape(3, 3)
+    try:
+        w = np.linalg.solve(L, mu)
+    except np.linalg.LinAlgError:
+        return np.array([]), np.array([])
+    wn = float(np.linalg.norm(w))
+    if wn <= 1.0 + 1e-9:
+        return np.array([]), np.array([])
+    what = w / wn
+    alpha = -1.0 / wn
+    rho = float(np.sqrt(max(1.0 - alpha * alpha, 0.0)))
+    e1, e2 = _orthonormal_frame_continuous(what, e1_state)
+    theta = np.linspace(0.0, 2.0 * np.pi, n_theta, endpoint=False)
+    v = alpha * what + rho * (np.cos(theta)[:, None] * e1 + np.sin(theta)[:, None] * e2)
+    pts = mu + v @ L.T
+    front = pts[:, 2] > 0.05
+    if np.count_nonzero(front) < max(8, n_theta // 4):
+        return np.array([]), np.array([])
+    # Drop behind-camera samples but keep angular order; close the loop
+    pts = pts[front]
+    xy = pts[:, :2] / pts[:, 2:3]
+    return np.append(xy[:, 0], xy[0, 0]), np.append(xy[:, 1], xy[0, 1])
+
+
+def _ellipsoid_surface_points(obs: dict, n_u: int = 16, n_v: int = 12) -> np.ndarray:
+    """Dense sample of an ellipsoid surface in world coordinates."""
+    u = np.linspace(0.0, 2.0 * np.pi, n_u, endpoint=False)
+    v = np.linspace(0.0, np.pi, n_v)
+    uu, vv = np.meshgrid(u, v, indexing="ij")
+    local = np.stack(
+        [
+            obs["semi_axes"][0] * np.sin(vv) * np.cos(uu),
+            obs["semi_axes"][1] * np.sin(vv) * np.sin(uu),
+            obs["semi_axes"][2] * np.cos(vv),
+        ],
+        axis=-1,
+    ).reshape(-1, 3)
+    return local @ np.asarray(obs["axes"], dtype=np.float64).T + np.asarray(
+        obs["center"], dtype=np.float64
+    )
+
+
+def _shape_probe_points_world(obs: dict) -> np.ndarray:
+    """World-frame sample points used for depth gating (center + surface/corners)."""
+    center = np.asarray(obs["center"], dtype=np.float64).reshape(1, 3)
+    if obs["shape"] == "ellipsoid":
+        return np.vstack([center, _ellipsoid_surface_points(obs, n_u=8, n_v=6)])
+    if obs["shape"] == "box":
+        h = np.asarray(obs["half_extents"], dtype=np.float64)
+        corners = np.array(
+            [
+                [sx * h[0], sy * h[1], sz * h[2]]
+                for sx in (-1.0, 1.0)
+                for sy in (-1.0, 1.0)
+                for sz in (-1.0, 1.0)
+            ]
+        )
+        pts = corners @ np.asarray(obs["axes"], dtype=np.float64).T + center
+        return np.vstack([center, pts])
+    return center
+
+
+def _rz_np(theta: float) -> np.ndarray:
+    c, s = np.cos(theta), np.sin(theta)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def _resolve_subject_ellipsoid_axes(
+    i: int,
+    t_full: np.ndarray,
+    subject_axes,
+    spin_rate,
+) -> np.ndarray:
+    """World attitude of the subject ellipsoid at frame ``i``.
+
+    Supports:
+      * ``subject_axes`` shape (3, 3) fixed, optional ``spin_rate`` about +z
+      * ``subject_axes`` shape (N, 3, 3) explicit trajectory (spin_rate ignored)
+    """
+    if subject_axes is None:
+        ax0 = np.eye(3)
+    else:
+        ax = np.asarray(subject_axes, dtype=np.float64)
+        if ax.ndim == 3:
+            return ax[min(i, ax.shape[0] - 1)]
+        ax0 = ax.reshape(3, 3)
+    if spin_rate is None or abs(float(spin_rate)) < 1e-15:
+        return ax0
+    t_i = float(t_full[min(i, len(t_full) - 1)])
+    return _rz_np(float(spin_rate) * t_i) @ ax0
+
+
+def _resolve_subject_ellipsoid_semi_axes(i: int, subject_semi) -> np.ndarray:
+    """Principal semi-axes at frame ``i``.
+
+    Supports fixed ``(3,)`` or per-frame ``(N, 3)`` trajectories.
+    """
+    semi = np.asarray(subject_semi, dtype=np.float64)
+    if semi.ndim == 2:
+        return semi[min(i, semi.shape[0] - 1)].reshape(3)
+    return semi.reshape(3)
+
+
+def _as_frame_scalar(value, i: int = 0) -> float:
+    """Index a scalar or per-frame array; last value is held if ``i`` overruns."""
+    arr = np.asarray(value, dtype=np.float64).reshape(-1)
+    if arr.size == 1:
+        return float(arr[0])
+    return float(arr[min(i, arr.size - 1)])
+
+
+def _alpha_is_time_varying(result) -> bool:
+    """True when ``alpha_x`` is a per-frame trajectory (variable-FOV sensor)."""
+    if "alpha_x" not in result:
+        return False
+    return np.asarray(result["alpha_x"]).reshape(-1).size > 1
+
+
+def _widest_fov_index(result) -> int:
+    """Frame index of the widest x-axis FOV (smallest ``alpha_x``)."""
+    ax = np.asarray(result["alpha_x"], dtype=np.float64).reshape(-1)
+    return int(np.argmin(ax))
+
+
+def _viewcone_A_c_from_result(result, i: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Match cinema_vp_* cone: A = diag(1/tan α_x, 1/tan α_y, 0), c = e_z.
+
+    ``alpha_x`` / ``alpha_y`` may be scalars or per-frame arrays.
+    """
+    ax = _as_frame_scalar(result["alpha_x"], i)
+    ay = _as_frame_scalar(result["alpha_y"], i)
+    A = np.diag([1.0 / np.tan(np.pi / ax), 1.0 / np.tan(np.pi / ay), 0.0])
+    c = np.array([0.0, 0.0, 1.0])
+    return A, c
+
+
+def _dual_ball_vertices_for_p(p: str | float) -> list[np.ndarray] | None:
+    """Exact dual-polytope vertices for p∈{1,∞}; None otherwise."""
+    if p in ("inf", np.inf, float("inf")):
+        eye = np.eye(3)
+        return [eye[i] for i in range(3)] + [-eye[i] for i in range(3)]
+    if p in (1, 1.0):
+        from itertools import product
+
+        return [np.array(s, dtype=float) for s in product((-1.0, 1.0), repeat=3)]
+    return None
+
+
+def _ellipsoid_support_point(mu: np.ndarray, L: np.ndarray, n: np.ndarray) -> np.ndarray:
+    """Point of E={μ+Lv:‖v‖₂≤1} attaining support σ_E(n)=nᵀμ+‖Lᵀn‖₂."""
+    Lt_n = L.T @ n
+    nrm = float(np.linalg.norm(Lt_n))
+    if nrm < 1e-15:
+        return np.asarray(mu, dtype=np.float64).copy()
+    return np.asarray(mu, dtype=np.float64) + L @ (Lt_n / nrm)
+
+
+def _ellipsoid_viewcone_support_points_sensor(
+    mu: np.ndarray,
+    L_s: np.ndarray,
+    A: np.ndarray,
+    c: np.ndarray,
+    p: str | float,
+    n_dual_samples: int = 256,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sensor-frame support points of E for the dual-support viewcone constraints.
+
+    Returns ``(points, residuals)`` with shape ``(K, 3)`` and ``(K,)``. Each point
+    is the geometric farthest point of the ellipsoid in a dual halfspace normal
+    ``n = Aᵀy − c`` — not a surface sample for LoS checking.
+    """
+    ys = _dual_ball_vertices_for_p(p)
+    if ys is None:
+        # Continuum dual ball: Fibonacci samples of B_q (deterministic, animation-stable).
+        if p in (2, 2.0):
+            q = 2.0
+        else:
+            p_f = float(p)
+            q = p_f / (p_f - 1.0)
+        U = _fibonacci_sphere(n_dual_samples)
+        U /= np.linalg.norm(U, ord=q, axis=1, keepdims=True)
+        ys = list(U)
+
+    pts = []
+    res = []
+    for y in ys:
+        n_dir = A.T @ y - c
+        pt = _ellipsoid_support_point(mu, L_s, n_dir)
+        pts.append(pt)
+        res.append(float(n_dir @ mu + np.linalg.norm(L_s.T @ n_dir)))
+    return np.asarray(pts, dtype=np.float64), np.asarray(res, dtype=np.float64)
+
+
+def _worst_fov_point_on_ellipsoid(
+    mu: np.ndarray,
+    L_s: np.ndarray,
+    A: np.ndarray,
+    c: np.ndarray,
+    p: str | float,
+    v_prev: np.ndarray | None = None,
+    n_samples: int = 768,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Point of ``E`` maximizing the primal FOV residual ``‖Ar‖_p − cᵀr``.
+
+    Uses dense Fibonacci samples on the unit sphere in principal coordinates.
+    When ``v_prev`` is given, prefers a nearby near-maximizer so the marker
+    does not teleport when several surface points are nearly tied.
+    """
+    V = _fibonacci_sphere(n_samples)
+    pts = mu + V @ L_s.T
+    ord_ = np.inf if p in ("inf", np.inf, float("inf")) else float(p)
+    residuals = np.array(
+        [float(np.linalg.norm(A @ r, ord=ord_) - c @ r) for r in pts], dtype=np.float64
+    )
+    best = float(np.max(residuals))
+    # Continuity band: among near-worst points, stay close to the previous v
+    near = residuals >= best - max(1e-4, 0.02 * (abs(best) + 1.0))
+    cand_idx = np.flatnonzero(near)
+    if v_prev is not None and cand_idx.size:
+        dots = V[cand_idx] @ np.asarray(v_prev, dtype=np.float64).reshape(3)
+        bi = int(cand_idx[int(np.argmax(dots))])
+    else:
+        bi = int(np.argmax(residuals))
+    return pts[bi], V[bi]
+
+
+def _polytope_silhouette_xy(
+    points_world: np.ndarray,
+    cam_pos: np.ndarray,
+    cam_quat: np.ndarray,
+    R_sb: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Image-plane convex-hull silhouette of world-frame polytope vertices."""
+    pts_s = _project_world_points_frame(points_world, cam_pos, cam_quat, R_sb)
+    front = pts_s[:, 2] > 0.05
+    if np.count_nonzero(front) < 3:
+        return np.array([]), np.array([])
+    xy = _project_sensor_xy(pts_s[front])
+    # 2D convex hull of the projected front vertices
+    try:
+        from scipy.spatial import ConvexHull
+
+        hull = ConvexHull(xy)
+        order = np.append(hull.vertices, hull.vertices[0])
+        return xy[order, 0], xy[order, 1]
+    except Exception:
+        return xy[:, 0], xy[:, 1]
+
+
+def _shape_silhouette_xy(
+    obs: dict,
+    cam_pos: np.ndarray,
+    cam_quat: np.ndarray,
+    R_sb: np.ndarray,
+    *,
+    e1_state: list | None = None,
+    n_theta: int = 128,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Image-plane silhouette of an ellipsoid or box (empty if entirely behind cam)."""
+    if obs["shape"] == "ellipsoid":
+        R_body = qdcm(cam_quat)
+        R_sens = np.asarray(R_sb, dtype=np.float64) @ R_body.T
+        center = np.asarray(obs["center"], dtype=np.float64).reshape(3)
+        ax = np.asarray(obs["axes"], dtype=np.float64).reshape(3, 3)
+        semi = np.asarray(obs["semi_axes"], dtype=np.float64).reshape(3)
+        mu = R_sens @ (center - np.asarray(cam_pos, dtype=np.float64).reshape(3))
+        L_s = R_sens @ (ax @ np.diag(semi))
+        xs, ys = _ellipsoid_limb_silhouette_xy(mu, L_s, n_theta=n_theta, e1_state=e1_state)
+        if xs.size:
+            return xs, ys
+        # Fallback: dense surface sample + hull (camera inside / degenerate limb)
+        pts_w = _ellipsoid_surface_points(obs, n_u=36, n_v=24)
+        pts_s = _project_world_points_frame(pts_w, cam_pos, cam_quat, R_sb)
+        front = pts_s[:, 2] > 0.05
+        if not np.any(front):
+            return np.array([]), np.array([])
+        return _convex_hull_xy(pts_s[front, :2] / pts_s[front, 2:3])
+
+    if obs["shape"] == "box":
+        # Oriented box corners
+        h = np.asarray(obs["half_extents"], dtype=np.float64)
+        corners = np.array(
+            [
+                [sx * h[0], sy * h[1], sz * h[2]]
+                for sx in (-1.0, 1.0)
+                for sy in (-1.0, 1.0)
+                for sz in (-1.0, 1.0)
+            ]
+        )
+        pts_w = corners @ np.asarray(obs["axes"], dtype=np.float64).T + np.asarray(
+            obs["center"], dtype=np.float64
+        )
+    else:
+        # Sphere fallback
+        r = float(obs.get("radius", 1.0))
+        center_sen = _project_world_points_frame(
+            np.asarray(obs["center"]).reshape(1, 3), cam_pos, cam_quat, R_sb
+        )[0]
+        return _obstacle_circle_xy(center_sen, r)
+
+    pts_s = _project_world_points_frame(pts_w, cam_pos, cam_quat, R_sb)
+    # Drop near-camera singularities (huge projections) and behind-camera points.
+    front = pts_s[:, 2] > 0.05
+    if not np.any(front):
+        return np.array([]), np.array([])
+    proj = pts_s[front, :2] / pts_s[front, 2:3]
+    return _convex_hull_xy(proj)
+
+
+def _obstacle_depth_gated(
+    obs: dict,
+    cam_pos: np.ndarray,
+    cam_quat: np.ndarray,
+    R_sb: np.ndarray,
+    z_kp: float,
+) -> bool:
+    """True if any probe point of the obstacle lies between camera and keypoint."""
+    pts_w = _shape_probe_points_world(obs)
+    pts_s = _project_world_points_frame(pts_w, cam_pos, cam_quat, R_sb)
+    z = pts_s[:, 2]
+    return bool(np.any((z > 1e-6) & (z < z_kp)))
+
+
+def _occlusion_shape_style(shape: str) -> tuple[str, str, str]:
+    """(fill, line, legend name) for camera-animation obstacle silhouettes."""
+    if shape == "box":
+        return "rgba(230, 140, 40, 0.45)", "rgba(180, 90, 10, 0.95)", r"$\text{box}$"
+    if shape == "ellipsoid":
+        return "rgba(90, 140, 210, 0.40)", "rgba(40, 90, 160, 0.95)", r"$\text{ellipsoid}$"
+    return "rgba(180, 180, 200, 0.55)", "rgba(120, 120, 140, 0.9)", r"$\text{obstacle}$"
+
+
+def _occlusion_shapes_from_results(result) -> list[dict]:
+    """Prefer structured ``occlusion_shapes``; else synthesize spheres from plotting keys."""
+    shapes = result.get("occlusion_shapes")
+    if shapes:
+        return list(shapes)
+    centers = result.get("obstacles_centers")
+    radii = _world_radii_from_plotting(result)
+    if centers is None or radii is None:
+        return []
+    axes_list = result.get("obstacles_axes")
+    out = []
+    for i, center in enumerate(centers):
+        r = radii[i]
+        # Isotropic → sphere; anisotropic → ellipsoid (world semi-axes = r if already
+        # inverted by _world_radii_from_plotting to scalars — that helper returns one
+        # float per obstacle from the first inv-scale component). Prefer full vector.
+        rad_raw = None
+        if "obstacles_radii" in result:
+            rad_raw = np.asarray(result["obstacles_radii"][i], dtype=float).reshape(-1)
+        if rad_raw is not None and rad_raw.size == 3 and not np.allclose(rad_raw, rad_raw[0]):
+            semi = 1.0 / rad_raw
+            ax = np.eye(3) if axes_list is None else np.asarray(axes_list[i], dtype=float)
+            out.append(
+                {
+                    "shape": "ellipsoid",
+                    "center": np.asarray(center, dtype=float),
+                    "semi_axes": semi,
+                    "axes": ax,
+                }
+            )
+        else:
+            out.append(
+                {
+                    "shape": "sphere",
+                    "center": np.asarray(center, dtype=float),
+                    "radius": float(r),
+                }
+            )
+    return out
+
+
 def full_subject_traj_time(results: OptimizationResults, params: Config):
     t_nodes = results.nodes["time"]
     t_full = results.trajectory["time"]
@@ -890,14 +1405,16 @@ def full_subject_traj_time(results: OptimizationResults, params: Config):
         raise ValueError("`R_sb` not found in results. Cannot compute sensor frame.")
 
 
-def _camera_cone_outline_xy(result, n_grid: int = 50) -> tuple[np.ndarray, np.ndarray]:
+def _camera_cone_outline_xy(result, n_grid: int = 50, i: int = 0) -> tuple[np.ndarray, np.ndarray]:
     """Closed (x, y) polyline for the red camera-frame outline in 2D sensor view."""
     if "alpha_x" not in result or "alpha_y" not in result:
         raise ValueError("`alpha_x` and `alpha_y` not found in results.")
     if "norm_type" not in result:
         raise ValueError("`norm_type` not found in results.")
 
-    A = np.diag([1 / np.tan(np.pi / result["alpha_y"]), 1 / np.tan(np.pi / result["alpha_x"])])
+    ax = _as_frame_scalar(result["alpha_x"], i)
+    ay = _as_frame_scalar(result["alpha_y"], i)
+    A = np.diag([1 / np.tan(np.pi / ay), 1 / np.tan(np.pi / ax)])
     range_limit = 10 if _results_has_moving_subject(result) else 80
     norm_type = result["norm_type"]
     ord_ = np.inf if norm_type == "inf" else norm_type
@@ -967,8 +1484,10 @@ def _camera_subject_traces(
     ]
 
 
-def _add_camera_frame_outline(fig: go.Figure, result) -> None:
-    cone_x, cone_y = _camera_cone_outline_xy(result)
+def _add_camera_frame_outline(fig: go.Figure, result, i: int | None = None) -> None:
+    if i is None:
+        i = _widest_fov_index(result) if _alpha_is_time_varying(result) else 0
+    cone_x, cone_y = _camera_cone_outline_xy(result, i=i)
     fig.add_trace(
         go.Scatter(
             x=cone_x,
@@ -981,6 +1500,229 @@ def _add_camera_frame_outline(fig: go.Figure, result) -> None:
     )
 
 
+def create_connection_line_3d(positions, i, node_a, node_b, color="red", width=3):
+    """Create a 3D line connecting two nodes."""
+    return go.Scatter3d(
+        x=[positions[node_a][i][0], positions[node_b][i][0]],
+        y=[positions[node_a][i][1], positions[node_b][i][1]],
+        z=[positions[node_a][i][2], positions[node_b][i][2]],
+        mode="lines",
+        line={"color": color, "width": width},
+        showlegend=False,
+    )
+
+
+def create_connection_line_2d_projected(positions, i, node_a, node_b, color="red", width=3):
+    """Create a 2D line connecting two nodes with z-normalization (perspective projection)."""
+    return go.Scatter(
+        x=[
+            positions[node_a][i][0] / positions[node_a][i][2],
+            positions[node_b][i][0] / positions[node_b][i][2],
+        ],
+        y=[
+            positions[node_a][i][1] / positions[node_a][i][2],
+            positions[node_b][i][1] / positions[node_b][i][2],
+        ],
+        mode="lines",
+        line={"color": color, "width": width},
+        showlegend=False,
+    )
+
+
+def add_cone_surface(fig, A, norm_type, x_range, y_range, opacity=0.25, n_points=20):
+    """Add a second-order cone surface to a plotly figure.
+
+    Args:
+        fig: plotly figure
+        A: 2x2 conic constraint matrix
+        norm_type: "inf" or numeric norm order
+        x_range: (min, max) tuple for x values
+        y_range: (min, max) tuple for y values
+        opacity: surface opacity (0-1)
+        n_points: mesh resolution
+
+    Returns:
+        fig: modified figure
+    """
+    x = np.linspace(x_range[0], x_range[1], n_points)
+    y = np.linspace(y_range[0], y_range[1], n_points)
+    X, Y = np.meshgrid(x, y)
+
+    z = []
+    for x_val in x:
+        for y_val in y:
+            if norm_type == "inf":
+                z.append(np.linalg.norm(A @ np.array([x_val, y_val]), axis=0, ord=np.inf))
+            else:
+                z.append(np.linalg.norm(A @ np.array([x_val, y_val]), axis=0, ord=norm_type))
+    z = np.array(z)
+
+    fig.add_trace(
+        go.Surface(x=X, y=Y, z=z.reshape(n_points, n_points), opacity=opacity, showscale=False)
+    )
+    return fig
+
+
+def add_cone_projections(
+    fig, A, norm_type, x_vals, y_vals, x_range, y_range, color="grey", width=3
+):
+    """Add x-z and y-z plane projections of a cone to a plotly figure.
+
+    Args:
+        fig: plotly figure
+        A: 2x2 conic constraint matrix
+        norm_type: "inf" or numeric norm order
+        x_vals: x-coordinate(s) for y-z projection plane
+        y_vals: y-coordinate(s) for x-z projection plane
+        x_range: (min, max) tuple for x values
+        y_range: (min, max) tuple for y values
+        color: line color
+        width: line width
+
+    Returns:
+        fig: modified figure
+    """
+    x = np.linspace(x_range[0], x_range[1], 20)
+    y = np.linspace(y_range[0], y_range[1], 20)
+
+    # X-Z plane projection (y fixed)
+    z_x = compute_cone_projection(x, A, norm_type, fixed_axis_value=0, axis_index=0)
+    fig.add_trace(
+        go.Scatter3d(
+            y=x,
+            x=y_vals,
+            z=z_x,
+            mode="lines",
+            showlegend=False,
+            line={"color": color, "width": width},
+        )
+    )
+
+    # Y-Z plane projection (x fixed)
+    z_y = compute_cone_projection(y, A, norm_type, fixed_axis_value=0, axis_index=1)
+    fig.add_trace(
+        go.Scatter3d(
+            y=x_vals,
+            x=y,
+            z=z_y,
+            mode="lines",
+            showlegend=False,
+            line={"color": color, "width": width},
+        )
+    )
+
+    return fig
+
+
+def compute_cone_projection(values, A, norm_type, fixed_axis_value=0, axis_index=0):
+    """Compute 1D projection of conic constraint.
+
+    Args:
+        values: array of values to evaluate along one axis
+        A: conic constraint matrix (2x2)
+        norm_type: "inf" or numeric norm order
+        fixed_axis_value: value for the fixed axis (default 0)
+        axis_index: 0 for x-projection, 1 for y-projection
+
+    Returns:
+        Array of z-values defining the cone boundary
+    """
+    z = []
+    for val in values:
+        vector = [0, 0]
+        vector[axis_index] = val
+        vector[1 - axis_index] = fixed_axis_value
+
+        if norm_type == "inf":
+            z.append(np.linalg.norm(A @ np.array(vector), axis=0, ord=np.inf))
+        else:
+            z.append(np.linalg.norm(A @ np.array(vector), axis=0, ord=norm_type))
+    return np.array(z)
+
+
+def frame_args(duration):
+    """Create frame arguments for plotly animations.
+
+    Args:
+        duration: duration in milliseconds
+
+    Returns:
+        Dictionary of frame arguments
+    """
+    return {
+        "frame": {"duration": duration},
+        "mode": "immediate",
+        "fromcurrent": True,
+        "transition": {"duration": duration, "easing": "linear"},
+    }
+
+
+def add_animation_controls(
+    fig, slider_x=0.15, slider_y=0.32, play_speed=50, frame_speed=500, button_x=None, button_y=None
+):
+    """Add animation slider and play/pause controls to a plotly figure.
+
+    Args:
+        fig: plotly figure with frames already set
+        slider_x: x position of slider (0-1)
+        slider_y: y position of slider (0-1)
+        play_speed: play button frame duration in ms
+        frame_speed: slider frame duration in ms
+        button_x: optional x position of buttons (defaults to slider_x)
+        button_y: optional y position of buttons (defaults to slider_y)
+
+    Returns:
+        fig: modified figure
+    """
+    # Default button position to slider position if not specified
+    if button_x is None:
+        button_x = slider_x
+    if button_y is None:
+        button_y = slider_y
+
+    sliders = [
+        {
+            "pad": {"b": 10, "t": 60},
+            "len": 0.8,
+            "x": slider_x,
+            "y": slider_y,
+            "steps": [
+                {
+                    "args": [[f.name], frame_args(frame_speed)],
+                    "label": f.name,
+                    "method": "animate",
+                }
+                for f in fig.frames
+            ],
+        }
+    ]
+
+    updatemenus = [
+        {
+            "buttons": [
+                {
+                    "args": [None, frame_args(play_speed)],
+                    "label": "Play",
+                    "method": "animate",
+                },
+                {
+                    "args": [[None], frame_args(0)],
+                    "label": "Pause",
+                    "method": "animate",
+                },
+            ],
+            "direction": "left",
+            "pad": {"r": 10, "t": 70},
+            "type": "buttons",
+            "x": button_x,
+            "y": button_y,
+        }
+    ]
+
+    fig.update_layout(updatemenus=updatemenus, sliders=sliders)
+    return fig
+
+
 def _apply_camera_view_layout(
     fig: go.Figure,
     title: str,
@@ -988,6 +1730,7 @@ def _apply_camera_view_layout(
     width: int | None = None,
     height: int | None = None,
     template: str = "plotly_dark",
+    axis_limit: float = 1.1,
 ) -> None:
     """Shared axis styling for static and animated 2D camera views."""
     layout_kwargs: dict = {
@@ -1010,7 +1753,7 @@ def _apply_camera_view_layout(
         ticks="outside",
         tickwidth=0,
         tickcolor="black",
-        range=[-1.1, 1.1],
+        range=[-axis_limit, axis_limit],
     )
     fig.update_yaxes(
         showgrid=False,
@@ -1019,7 +1762,7 @@ def _apply_camera_view_layout(
         ticks="outside",
         tickwidth=0,
         tickcolor="black",
-        range=[-1.1, 1.1],
+        range=[-axis_limit, axis_limit],
     )
     if width is not None and height is not None:
         fig.update_layout(autosize=False, width=width, height=height)
@@ -1058,7 +1801,896 @@ def plot_camera_view(result: OptimizationResults, params: Config | dict | None =
 
     _apply_camera_view_layout(fig, title, width=800, height=800, template="simple_white")
 
-    fig.write_image("figures/camera_view.svg")
+    _write_image_best_effort(fig, "figures/camera_view.svg")
+
+    return fig
+
+
+def _write_image_best_effort(fig: go.Figure, path: str, attempts: int = 3) -> bool:
+    """Save ``fig`` with kaleido, retrying, and warn instead of raising on failure.
+
+    kaleido 1.x intermittently fails with ``ReferenceError: kaleido_scopes is not
+    defined`` (its headless page is not ready yet). A failed side-effect export
+    must not kill the script, since that also tears down any running Viser servers.
+    """
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(attempts):
+        try:
+            fig.write_image(path)
+            return True
+        except Exception as exc:  # kaleido / browser errors vary by version
+            last = exc
+    print(f"[plot] Could not save {path} ({type(last).__name__}); continuing.")
+    return False
+
+
+def plot_camera_animation(
+    result: OptimizationResults,
+    params: Config | dict | None = None,
+    path="",
+) -> go.Figure:
+    """Animate the keypoint trajectory in the (perspective) sensor / camera frame.
+
+    Grows the image-plane trail over time inside the FOV outline, with SCP node
+    markers and a current-position crosshair. Useful for inspecting motion blur
+    of the resolved keypoint.
+
+    When ``subject_ellipsoid_semi_axes`` (and optional ``subject_ellipsoid_axes``)
+    are present on ``result``, the oriented subject ellipsoid is drawn as its
+    image-plane silhouette each frame, with the binding dual-support contact
+    marked. Semi-axes may be fixed ``(3,)`` or a per-frame trajectory ``(N, 3)``.
+    When ``subject_polytope_vertices`` (and optional ``subject_polytope_axes``)
+    are present, the subject polytope silhouette and its binding vertex (worst
+    point-FOV residual) are drawn instead.
+
+    Obstacles (``occlusion_shapes``, or sphere/ellipsoid plotting keys) are drawn
+    as image-plane silhouettes — but only while *some* part of the body lies
+    *in front of* the primary keypoint along the sensor boresight
+    (``0 < z < z_kp`` for any center/corner/surface probe). Boxes and ellipsoids
+    use distinct colors. Axes expand slightly when shaped occluders or a subject
+    body are present so off-FOV silhouettes remain visible outside the
+    red camera-frame outline.
+    """
+    del path  # kept for call-site compatibility
+    if isinstance(params, dict):
+        result.update_plotting_data(**params)
+
+    title = r"$\text{Sensor-Frame Trajectory}$"
+    subs_traj_world, subs_positions_sen, _, subs_positions_sen_node = full_subject_traj_time(
+        result, params
+    )
+    fig = go.Figure()
+
+    colors = generate_subject_colors(len(subs_positions_sen), min_rgb=10, max_rgb=255)
+    n_subs = len(subs_positions_sen)
+    # Outline + per subject: trail line, node markers, current-position marker
+    traces_per_sub = 3
+
+    shapes = _occlusion_shapes_from_results(result)
+    n_obs = len(shapes)
+    subject_semi = result.get("subject_ellipsoid_semi_axes")
+    subject_axes = result.get("subject_ellipsoid_axes")
+    subject_spin = result.get("subject_ellipsoid_spin_rate")
+    subject_poly_verts = result.get("subject_polytope_vertices")
+    subject_poly_axes = result.get("subject_polytope_axes")
+    n_subject_body = 1 if (subject_semi is not None or subject_poly_verts is not None) else 0
+    n_support_pts = 1 if n_subject_body else 0
+    t_full = np.asarray(result.trajectory["time"], dtype=np.float64).flatten()
+    R_sb = np.asarray(result.plotting_data["R_sb"], dtype=np.float64)
+    cam_pos_traj, cam_quat_traj = _camera_poses_at_times(result, t_full)
+    norm_type = result.get("norm_type", "inf")
+    has_viewcone = n_subject_body and "alpha_x" in result and "alpha_y" in result
+
+    n_outline = 1
+    animated_trace_ids = list(
+        range(n_outline + traces_per_sub * n_subs + n_subject_body + n_support_pts + n_obs)
+    )
+
+    # Continuity state so silhouette / binding marker don't jump frame-to-frame
+    _ellip_e1_state: list = [None]
+    _bind_v_state: list = [None]
+    _poly_bind_prev: list = [None]
+
+    def _subject_ellipsoid_silhouette(i: int) -> tuple[np.ndarray, np.ndarray]:
+        if subject_semi is None:
+            return np.array([]), np.array([])
+        center = np.asarray(subs_traj_world[0][i], dtype=np.float64).reshape(3)
+        ax = _resolve_subject_ellipsoid_axes(i, t_full, subject_axes, subject_spin)
+        obs = {
+            "shape": "ellipsoid",
+            "center": center,
+            "semi_axes": _resolve_subject_ellipsoid_semi_axes(i, subject_semi),
+            "axes": ax,
+        }
+        return _shape_silhouette_xy(
+            obs,
+            cam_pos_traj[i],
+            cam_quat_traj[i],
+            R_sb,
+            e1_state=_ellip_e1_state,
+            n_theta=160,
+        )
+
+    def _subject_polytope_silhouette(i: int) -> tuple[np.ndarray, np.ndarray]:
+        if subject_poly_verts is None:
+            return np.array([]), np.array([])
+        center = np.asarray(subs_traj_world[0][i], dtype=np.float64).reshape(3)
+        ax = (
+            np.eye(3)
+            if subject_poly_axes is None
+            else np.asarray(subject_poly_axes, dtype=np.float64)
+        )
+        verts_l = np.asarray(subject_poly_verts, dtype=np.float64).reshape(-1, 3)
+        pts_w = (ax @ verts_l.T).T + center
+        return _polytope_silhouette_xy(pts_w, cam_pos_traj[i], cam_quat_traj[i], R_sb)
+
+    def _binding_support_point_xy(i: int) -> tuple[np.ndarray, np.ndarray]:
+        """Image-plane (x, y) of the binding contact (ellipsoid support or poly vertex)."""
+        empty = np.array([]), np.array([])
+        if not has_viewcone:
+            return empty
+        A_cone, c_cone = _viewcone_A_c_from_result(result, i)
+        center = np.asarray(subs_traj_world[0][i], dtype=np.float64).reshape(3)
+        R_body = qdcm(cam_quat_traj[i])
+        R_sens = R_sb @ R_body.T
+
+        if subject_poly_verts is not None:
+            ax = (
+                np.eye(3)
+                if subject_poly_axes is None
+                else np.asarray(subject_poly_axes, dtype=np.float64)
+            )
+            verts_l = np.asarray(subject_poly_verts, dtype=np.float64).reshape(-1, 3)
+            pts_w = (ax @ verts_l.T).T + center
+            pts_s = _project_world_points_frame(pts_w, cam_pos_traj[i], cam_quat_traj[i], R_sb)
+            front = pts_s[:, 2] > 0.05
+            if not np.any(front):
+                return empty
+            pts_s = pts_s[front]
+            ord_ = np.inf if norm_type in ("inf", np.inf, float("inf")) else norm_type
+            residuals = np.array(
+                [float(np.linalg.norm(A_cone @ r, ord=ord_) - c_cone @ r) for r in pts_s]
+            )
+            best = float(np.max(residuals))
+            near = residuals >= best - max(1e-4, 0.02 * (abs(best) + 1.0))
+            cand = np.flatnonzero(near)
+            if _poly_bind_prev[0] is not None and cand.size:
+                d = np.linalg.norm(pts_s[cand] - _poly_bind_prev[0], axis=1)
+                bi = int(cand[int(np.argmin(d))])
+            else:
+                bi = int(np.argmax(residuals))
+            _poly_bind_prev[0] = pts_s[bi].copy()
+            xy = _project_sensor_xy(pts_s[bi : bi + 1])
+            return xy[:, 0], xy[:, 1]
+
+        if subject_semi is None:
+            return empty
+        ax = _resolve_subject_ellipsoid_axes(i, t_full, subject_axes, subject_spin)
+        L_world = ax @ np.diag(_resolve_subject_ellipsoid_semi_axes(i, subject_semi))
+        mu = R_sens @ (center - cam_pos_traj[i])
+        L_s = R_sens @ L_world
+        # Primal worst-FOV point on E (continuous) rather than dual-sample hopping
+        pt_s, v_best = _worst_fov_point_on_ellipsoid(
+            mu, L_s, A_cone, c_cone, norm_type, v_prev=_bind_v_state[0]
+        )
+        _bind_v_state[0] = v_best
+        if float(pt_s[2]) <= 0.05:
+            return empty
+        xy = _project_sensor_xy(pt_s.reshape(1, 3))
+        return xy[:, 0], xy[:, 1]
+
+    def _frame_traces(i: int) -> list[go.Scatter]:
+        cone_x, cone_y = _camera_cone_outline_xy(result, i=i)
+        frame_data: list[go.Scatter] = [
+            go.Scatter(
+                x=cone_x,
+                y=cone_y,
+                mode="lines",
+                line={"color": "red", "width": 5},
+                name=r"$\text{Camera Frame}$",
+                showlegend=False,
+            )
+        ]
+        for sub_idx, sub_traj in enumerate(subs_positions_sen):
+            sub_traj = np.asarray(sub_traj)
+            sub_traj_nodal = np.asarray(subs_positions_sen_node[sub_idx])
+            frac = i / max(len(sub_traj) - 1, 1)
+            n_nodes = max(1, int(frac * (sub_traj_nodal.shape[0] - 1)) + 1)
+            n_nodes = min(n_nodes, sub_traj_nodal.shape[0])
+            frame_data.extend(
+                _camera_subject_traces(
+                    sub_traj,
+                    sub_traj_nodal,
+                    colors[sub_idx],
+                    traj_end=i + 1,
+                    n_nodes_visible=n_nodes,
+                )
+            )
+            cur = _project_sensor_xy(sub_traj[i : i + 1])
+            frame_data.append(
+                go.Scatter(
+                    x=cur[:, 0],
+                    y=cur[:, 1],
+                    mode="markers",
+                    marker={
+                        "color": colors[sub_idx],
+                        "size": 14,
+                        "symbol": "x",
+                        "line": {"width": 2, "color": "white"},
+                    },
+                    name=r"$\text{keypoint}$" if sub_idx == 0 else None,
+                    showlegend=False,
+                )
+            )
+
+        if n_subject_body:
+            if subject_poly_verts is not None:
+                xs_e, ys_e = _subject_polytope_silhouette(i)
+                fill = "rgba(80, 160, 220, 0.22)"
+                line = "rgba(40, 110, 180, 0.95)"
+            else:
+                xs_e, ys_e = _subject_ellipsoid_silhouette(i)
+                fill = "rgba(255, 120, 80, 0.22)"
+                line = "rgba(220, 80, 40, 0.95)"
+            frame_data.append(
+                go.Scatter(
+                    x=xs_e,
+                    y=ys_e,
+                    mode="lines",
+                    fill="toself",
+                    fillcolor=fill,
+                    line={"color": line, "width": 2.5},
+                    showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+            xs_b, ys_b = _binding_support_point_xy(i)
+            frame_data.append(
+                go.Scatter(
+                    x=xs_b,
+                    y=ys_b,
+                    mode="markers",
+                    marker={
+                        "color": "rgba(180, 0, 120, 0.95)",
+                        "size": 14,
+                        "symbol": "diamond",
+                        "line": {"width": 2, "color": "white"},
+                    },
+                    showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+
+        z_kp = float(np.asarray(subs_positions_sen[0])[i, 2])
+        for shape in shapes:
+            fill, line, _label = _occlusion_shape_style(shape["shape"])
+            show = _obstacle_depth_gated(shape, cam_pos_traj[i], cam_quat_traj[i], R_sb, z_kp)
+            if show:
+                xs, ys = _shape_silhouette_xy(shape, cam_pos_traj[i], cam_quat_traj[i], R_sb)
+            else:
+                xs, ys = np.array([]), np.array([])
+            frame_data.append(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines",
+                    fill="toself",
+                    fillcolor=fill,
+                    line={"color": line, "width": 2.0},
+                    showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+        return frame_data
+
+    # Seed figure with the first animated frame
+    for trace in _frame_traces(0):
+        fig.add_trace(trace)
+
+    # Fixed legend entries (not animated) so shape types remain labeled even if
+    # nothing is depth-gated / on-screen at the first frame.
+    fig.add_trace(
+        go.Scatter(
+            x=[None],
+            y=[None],
+            mode="markers",
+            marker={"color": colors[0], "size": 10, "symbol": "x"},
+            name=r"$\text{keypoint}$",
+            showlegend=True,
+        )
+    )
+    if n_subject_body:
+        if subject_poly_verts is not None:
+            body_name = r"$\text{subject polytope}$"
+            fill = "rgba(80, 160, 220, 0.22)"
+            line = "rgba(40, 110, 180, 0.95)"
+            bind_name = r"$\text{binding vertex}$"
+        else:
+            body_name = r"$\text{subject ellipsoid}$"
+            fill = "rgba(255, 120, 80, 0.22)"
+            line = "rgba(220, 80, 40, 0.95)"
+            bind_name = r"$\text{binding support point}$"
+        fig.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="lines",
+                fill="toself",
+                fillcolor=fill,
+                line={"color": line, "width": 2.5},
+                name=body_name,
+                showlegend=True,
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="markers",
+                marker={
+                    "color": "rgba(180, 0, 120, 0.95)",
+                    "size": 14,
+                    "symbol": "diamond",
+                },
+                name=bind_name,
+                showlegend=True,
+            )
+        )
+    for kind in sorted({s["shape"] for s in shapes}):
+        fill, line, label = _occlusion_shape_style(kind)
+        fig.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="lines",
+                fill="toself",
+                fillcolor=fill,
+                line={"color": line, "width": 2.0},
+                name=label,
+                showlegend=True,
+            )
+        )
+
+    n_full = len(subs_positions_sen[0])
+    # Denser sampling when a subject body is drawn (silhouette needs temporal fidelity)
+    target_frames = 240 if n_subject_body else 120
+    step = max(1, n_full // target_frames)
+    # Reset continuity state before baking frames in time order
+    _ellip_e1_state[0] = None
+    _bind_v_state[0] = None
+    _poly_bind_prev[0] = None
+    frame_indices = list(range(0, n_full, step))
+    if frame_indices[-1] != n_full - 1:
+        frame_indices.append(n_full - 1)
+    frames = [
+        go.Frame(name=str(i), data=_frame_traces(i), traces=animated_trace_ids)
+        for i in frame_indices
+    ]
+    fig.frames = frames
+
+    # Faster playback for body silhouettes (~realtime at ~240 frames / 40 s)
+    play_ms = 25 if n_subject_body else 50
+    add_animation_controls(
+        fig, slider_x=0.15, slider_y=0.15, play_speed=play_ms, frame_speed=play_ms
+    )
+    # Expand axes so depth-gated / subject silhouettes just outside the FOV stay visible.
+    axis_lim = 3.5 if (n_obs or n_subject_body) else 1.1
+    _apply_camera_view_layout(
+        fig, title, width=800, height=800, template="simple_white", axis_limit=axis_lim
+    )
+    return fig
+
+
+def plot_camera_polytope_animation(result: dict, params: Config, path="") -> None:
+    sub_positions_sen, _, sub_positions_sen_node = full_subject_traj_time(
+        result["x_full"], params, False
+    )
+    fig = go.Figure()
+
+    # Add blank plots for the subjects
+    for _ in range(500):
+        fig.add_trace(
+            go.Scatter3d(x=[], y=[], z=[], mode="lines+markers", line={"color": "blue", "width": 2})
+        )
+
+    # Create a cone plot
+    A = np.diag(
+        [1 / np.tan(np.pi / params.vp.alpha_y), 1 / np.tan(np.pi / params.vp.alpha_x)]
+    )  # Conic Matrix
+
+    # Meshgrid
+    range_limit = 10 if params.vp.tracking else 80
+    x = np.linspace(-range_limit, range_limit, 50)
+    y = np.linspace(-range_limit, range_limit, 50)
+    X, Y = np.meshgrid(x, y)
+
+    # Define the condition for the second order cone
+    z = np.array(
+        [
+            np.linalg.norm(
+                A @ np.array([x_val, y_val]),
+                axis=0,
+                ord=(np.inf if params.vp.norm == "inf" else params.vp.norm),
+            )
+            for x_val in x
+            for y_val in y
+        ]
+    )
+
+    # Extract the points from the meshgrid
+    X, Y, Z = X.flatten(), Y.flatten(), z.flatten()
+
+    # Normalize the coordinates by the Z value
+    X, Y = X / Z, Y / Z
+
+    # Order the points so they are connected in radial order about the origin
+    order = np.argsort(np.arctan2(Y, X))
+    X, Y = X[order], Y[order]
+
+    # Repeat the first point to close the cone
+    X, Y = np.append(X, X[0]), np.append(Y, Y[0])
+
+    # Plot the points on a red scatter plot
+    fig.add_trace(
+        go.Scatter(
+            x=X,
+            y=Y,
+            mode="lines",
+            line={"color": "red", "width": 5},
+            name=r"$\text{Camera Frame}$",
+            showlegend=False,
+        )
+    )
+
+    # Choose a random color for each subject
+    [
+        f"rgb({random.randint(10, 255)}, {random.randint(10, 255)}, {random.randint(10, 255)})"
+        for _ in sub_positions_sen
+    ]
+
+    frames = []
+    # Animate the subjects along their trajectories
+    for i in range(0, len(sub_positions_sen[0]), 2):
+        frame_data = []
+        for sub_idx, sub_traj in enumerate(sub_positions_sen):
+            sub_traj = np.array(sub_traj)
+            sub_traj_nodal = np.array(sub_positions_sen_node[sub_idx])
+            sub_traj[:, 0] /= sub_traj[:, 2]
+            sub_traj[:, 1] /= sub_traj[:, 2]
+            frame_data.append(
+                go.Scatter(
+                    x=sub_traj[: i + 1, 0],
+                    y=sub_traj[: i + 1, 1],
+                    mode="lines",
+                    line={"color": "darkblue", "width": 3},
+                    showlegend=False,
+                )
+            )
+
+            # Add in node when loop has reached point where node is present
+            scaled_index = int((i // (sub_traj.shape[0] / sub_traj_nodal.shape[0])) + 1)
+            sub_node_plot = sub_traj_nodal[:scaled_index]
+            sub_node_plot[:, 0] /= sub_node_plot[:, 2]
+            sub_node_plot[:, 1] /= sub_node_plot[:, 2]
+            frame_data.append(
+                go.Scatter(
+                    x=sub_node_plot[:, 0],
+                    y=sub_node_plot[:, 1],
+                    mode="markers",
+                    marker={"color": "darkblue", "size": 10},
+                    showlegend=False,
+                )
+            )
+
+        # Polytope connection topology: node -> [connected nodes]
+        polytope_connections = {
+            0: [16, 8, 12],
+            1: [17, 9, 12],
+            2: [16, 13, 10],
+            3: [17, 11, 13],
+            4: [18, 14, 8],
+            5: [19, 9, 14],
+            6: [18, 15, 10],
+            7: [19, 11, 15],
+            8: [0, 4, 10],
+            9: [1, 5, 11],
+            10: [8, 2, 6],
+            11: [3, 7, 9],
+            12: [0, 1, 14],
+            13: [2, 3, 15],
+            14: [4, 5, 12],
+            15: [13, 6, 7],
+            16: [0, 2, 17],
+            17: [1, 3, 16],
+            18: [4, 6, 19],
+            19: [5, 7, 18],
+        }
+        # Connect polytope vertices using helper function and topology dictionary
+        frame_data.extend(
+            [
+                create_connection_line_2d_projected(sub_positions_sen, i, node_a, node_b)
+                for node_a, connections in polytope_connections.items()
+                for node_b in connections
+            ]
+        )
+        frames.append(go.Frame(name=str(i), data=frame_data))
+
+    fig.frames = frames
+
+    # Add animation controls using modular component
+    add_animation_controls(fig, slider_x=0.15, slider_y=0.15, play_speed=50, frame_speed=500)
+
+    # Center the title for the plot
+    # fig.update_layout(title=title, title_x=0.5)
+    fig.update_layout(template="plotly_dark")
+    # Remove grid lines
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(showgrid=False)
+
+    # Remove center line
+    fig.update_xaxes(zeroline=False)
+    fig.update_yaxes(zeroline=False)
+
+    # Increase title size
+    fig.update_layout(title_font_size=20)
+
+    # Increase legend size
+    fig.update_layout(legend_font_size=15)
+
+    # Remove the axis numbers
+    fig.update_xaxes(showticklabels=False)
+    fig.update_yaxes(showticklabels=False)
+    # Remove ticks enrtirely
+    fig.update_xaxes(ticks="outside", tickwidth=0, tickcolor="black")
+    fig.update_yaxes(ticks="outside", tickwidth=0, tickcolor="black")
+
+    # Set x axis and y axis limits
+    fig.update_xaxes(range=[-1.1, 1.1])
+    fig.update_yaxes(range=[-1.1, 1.1])
+
+    # Move Title down
+    fig.update_layout(title_y=0.9)
+
+    # Set aspect ratio to be equal
+    # fig.update_layout(autosize=False, width=650, height=650)
+    # Remove marigns
+    fig.update_layout(margin={"l": 0, "r": 0, "b": 0, "t": 0})
+
+    return fig
+
+
+def plot_conic_view_animation(result: dict, params: Config, path="") -> None:
+    sub_positions_sen, _, sub_positions_sen_node = full_subject_traj_time(
+        result["x_full"], params, False
+    )
+    fig = go.Figure()
+    for i in range(100):
+        fig.add_trace(
+            go.Scatter3d(x=[], y=[], z=[], mode="lines+markers", line={"color": "blue", "width": 2})
+        )
+
+    # Create a cone plot
+    if "alpha_x" in result and "alpha_y" in result:
+        A = np.diag(
+            [1 / np.tan(np.pi / result["alpha_y"]), 1 / np.tan(np.pi / result["alpha_x"])]
+        )  # Conic Matrix
+    else:
+        raise ValueError("`alpha_x` and `alpha_y` not found in result dictionary.")
+
+    # Meshgrid
+    if "moving_subject" in result:
+        x = np.linspace(-6, 6, 20)
+        y = np.linspace(-6, 6, 20)
+    else:
+        x = np.linspace(-80, 80, 20)
+        y = np.linspace(-80, 80, 20)
+
+    X, Y = np.meshgrid(x, y)
+
+    if "norm_type" in result:
+        # Add cone surface using helper function
+        x_range = (x[0], x[-1])
+        y_range = (y[0], y[-1])
+        add_cone_surface(fig, A, result["norm_type"], x_range, y_range, opacity=0.25, n_points=20)
+        frames = []
+
+        if "moving_subject" in result:
+            x_vals = 12 * np.ones_like(np.array(sub_positions_sen[0])[:, 0])
+            y_vals = 12 * np.ones_like(np.array(sub_positions_sen[0])[:, 0])
+        else:
+            x_vals = 110 * np.ones_like(np.array(sub_positions_sen[0])[:, 0])
+            y_vals = 110 * np.ones_like(np.array(sub_positions_sen[0])[:, 0])
+
+        # Add cone projections using helper function
+        x_range = (x[0], x[-1])
+        y_range = (y[0], y[-1])
+        add_cone_projections(fig, A, result["norm_type"], x_vals, y_vals, x_range, y_range)
+    else:
+        raise ValueError("`norm_type` not found in result dictionary.")
+
+    # Choose a random color for each subject
+    colors = generate_subject_colors(len(sub_positions_sen), min_rgb=10, max_rgb=255)
+
+    sub_node_plot = []
+    for i in range(0, len(sub_positions_sen[0]), 4):
+        frame = go.Frame(name=str(i))
+        data = []
+        sub_idx = 0
+
+        for sub_traj in sub_positions_sen:
+            sub_traj = np.array(sub_traj)
+            sub_traj_nodal = np.array(sub_positions_sen_node[sub_idx])
+
+            if "moving_subject" in result:
+                x_vals = 12 * np.ones_like(sub_traj[: i + 1, 0])
+                y_vals = 12 * np.ones_like(sub_traj[: i + 1, 0])
+            else:
+                x_vals = 110 * np.ones_like(sub_traj[: i + 1, 0])
+                y_vals = 110 * np.ones_like(sub_traj[: i + 1, 0])
+
+            data.append(
+                go.Scatter3d(
+                    x=sub_traj[: i + 1, 0],
+                    y=y_vals,
+                    z=sub_traj[: i + 1, 2],
+                    mode="lines",
+                    showlegend=False,
+                    line={"color": "grey", "width": 4},
+                )
+            )
+            data.append(
+                go.Scatter3d(
+                    x=x_vals,
+                    y=sub_traj[: i + 1, 1],
+                    z=sub_traj[: i + 1, 2],
+                    mode="lines",
+                    showlegend=False,
+                    line={"color": "grey", "width": 4},
+                )
+            )
+
+            # Add subject position to data
+            sub_traj = np.array(sub_traj)
+            data.append(
+                go.Scatter3d(
+                    x=sub_traj[: i + 1, 0],
+                    y=sub_traj[: i + 1, 1],
+                    z=sub_traj[: i + 1, 2],
+                    mode="lines",
+                    line={"color": colors[sub_idx], "width": 3},
+                    showlegend=False,
+                )
+            )
+
+            # Add in node when loop has reached point where node is present
+            scaled_index = int((i // (sub_traj.shape[0] / sub_traj_nodal.shape[0])) + 1)
+            sub_node_plot = sub_traj_nodal[:scaled_index]
+
+            data.append(
+                go.Scatter3d(
+                    x=sub_node_plot[:, 0],
+                    y=sub_node_plot[:, 1],
+                    z=sub_node_plot[:, 2],
+                    mode="markers",
+                    marker={"color": colors[sub_idx], "size": 5},
+                    showlegend=False,
+                )
+            )
+
+            sub_idx += 1
+
+        frame.data = data
+        frames.append(frame)
+
+    fig.frames = frames
+
+    # Add animation controls using modular component
+    add_animation_controls(fig, slider_x=0.15, slider_y=0.32, play_speed=50, frame_speed=500)
+
+    # Set camera position
+    fig.update_layout(
+        scene_camera={
+            "up": {"x": 0, "y": 0, "z": 10},
+            "center": {"x": -2, "y": 0, "z": -3},
+            "eye": {"x": -28, "y": -22, "z": 15},
+        }
+    )
+
+    # Set axis labels
+    fig.update_layout(
+        scene={"xaxis_title": "x (m)", "yaxis_title": "y (m)", "zaxis_title": "z (m)"}
+    )
+
+    fig.update_layout(template="plotly_dark")
+
+    # Make only the grid lines thicker in the template
+    fig.update_layout(
+        scene={
+            "xaxis": {"showgrid": True, "gridwidth": 5},
+            "yaxis": {"showgrid": True, "gridwidth": 5},
+            "zaxis": {"showgrid": True, "gridwidth": 5},
+        }
+    )
+
+    fig.update_layout(scene={"aspectmode": "manual", "aspectratio": {"x": 20, "y": 20, "z": 20}})
+    # fig.update_layout(autosize=False, width=600, height=600)
+
+    # Remove marigns
+    fig.update_layout(margin={"l": 0, "r": 0, "b": 0, "t": 0})
+
+    return fig
+
+
+def plot_conic_view_polytope_animation(result: dict, params: Config, path="") -> None:
+    sub_positions_sen, _, sub_positions_sen_node = full_subject_traj_time(
+        result["x_full"], params, False
+    )
+    fig = go.Figure()
+    for i in range(500):
+        fig.add_trace(
+            go.Scatter3d(x=[], y=[], z=[], mode="lines+markers", line={"color": "blue", "width": 2})
+        )
+
+    # Create a cone plot
+    A = np.diag(
+        [1 / np.tan(np.pi / params.vp.alpha_y), 1 / np.tan(np.pi / params.vp.alpha_x)]
+    )  # Conic Matrix
+
+    # Meshgrid
+    if params.vp.tracking:
+        x = np.linspace(-6, 6, 20)
+        y = np.linspace(-6, 6, 20)
+    else:
+        x = np.linspace(-80, 80, 20)
+        y = np.linspace(-80, 80, 20)
+
+    X, Y = np.meshgrid(x, y)
+
+    # Add cone surface using helper function
+    x_range = (x[0], x[-1])
+    y_range = (y[0], y[-1])
+    add_cone_surface(fig, A, params.vp.norm, x_range, y_range, opacity=0.25, n_points=20)
+    frames = []
+
+    if params.vp.tracking:
+        x_vals = 12 * np.ones_like(np.array(sub_positions_sen[0])[:, 0])
+        y_vals = 12 * np.ones_like(np.array(sub_positions_sen[0])[:, 0])
+    else:
+        x_vals = 110 * np.ones_like(np.array(sub_positions_sen[0])[:, 0])
+        y_vals = 110 * np.ones_like(np.array(sub_positions_sen[0])[:, 0])
+
+    # Add cone projections using helper function
+    x_range = (x[0], x[-1])
+    y_range = (y[0], y[-1])
+    add_cone_projections(fig, A, params.vp.norm, x_vals, y_vals, x_range, y_range)
+
+    for i in range(0, len(sub_positions_sen[0]), 4):
+        frame = go.Frame(name=str(i))
+        data = []
+        sub_idx = 0
+
+        for sub_traj in sub_positions_sen:
+            sub_traj = np.array(sub_traj)
+            sub_traj_nodal = np.array(sub_positions_sen_node[sub_idx])
+
+            if params.vp.tracking:
+                x_vals = 12 * np.ones_like(sub_traj[: i + 1, 0])
+                y_vals = 12 * np.ones_like(sub_traj[: i + 1, 0])
+            else:
+                x_vals = 110 * np.ones_like(sub_traj[: i + 1, 0])
+                y_vals = 110 * np.ones_like(sub_traj[: i + 1, 0])
+
+            data.append(
+                go.Scatter3d(
+                    x=sub_traj[: i + 1, 0],
+                    y=y_vals,
+                    z=sub_traj[: i + 1, 2],
+                    mode="lines",
+                    showlegend=False,
+                    line={"color": "grey", "width": 4},
+                )
+            )
+            data.append(
+                go.Scatter3d(
+                    x=x_vals,
+                    y=sub_traj[: i + 1, 1],
+                    z=sub_traj[: i + 1, 2],
+                    mode="lines",
+                    showlegend=False,
+                    line={"color": "grey", "width": 4},
+                )
+            )
+
+            # Add subject position to data
+            sub_traj = np.array(sub_traj)
+            data.append(
+                go.Scatter3d(
+                    x=sub_traj[: i + 1, 0],
+                    y=sub_traj[: i + 1, 1],
+                    z=sub_traj[: i + 1, 2],
+                    mode="lines",
+                    line={"color": "darkblue", "width": 3},
+                    showlegend=False,
+                )
+            )
+
+            # Add in node when loop has reached point where node is present
+            scaled_index = int((i // (sub_traj.shape[0] / sub_traj_nodal.shape[0])) + 1)
+            sub_traj_nodal[:scaled_index]
+
+            sub_idx += 1
+
+        # Polytope connection topology: node -> [connected nodes]
+        polytope_connections = {
+            0: [16, 8, 12],
+            1: [17, 9, 12],
+            2: [16, 13, 10],
+            3: [17, 11, 13],
+            4: [18, 14, 8],
+            5: [19, 9, 14],
+            6: [18, 15, 10],
+            7: [19, 11, 15],
+            8: [0, 4, 12],
+            9: [1, 5, 11],
+            10: [8, 2, 6],
+            11: [3, 7, 9],
+            12: [0, 1, 14],
+            13: [2, 3, 15],
+            14: [4, 5, 12],
+            15: [13, 6, 7],
+            16: [0, 2, 17],
+            17: [1, 3, 16],
+            18: [4, 6, 19],
+            19: [5, 7, 18],
+        }
+
+        # Connect polytope vertices using helper function and topology dictionary
+        data.extend(
+            [
+                create_connection_line_3d(sub_positions_sen, i, node_a, node_b)
+                for node_a, connections in polytope_connections.items()
+                for node_b in connections
+            ]
+        )
+
+        frame.data = data
+        frames.append(frame)
+
+    fig.frames = frames
+
+    # Add animation controls using modular component
+    add_animation_controls(fig, slider_x=0.15, slider_y=0.32, play_speed=50, frame_speed=500)
+
+    # Set camera position
+    fig.update_layout(
+        scene_camera={
+            "up": {"x": 0, "y": 0, "z": 10},
+            "center": {"x": -2, "y": 0, "z": -3},
+            "eye": {"x": -28, "y": -22, "z": 15},
+        }
+    )
+
+    # Set axis labels
+    fig.update_layout(
+        scene={"xaxis_title": "x (m)", "yaxis_title": "y (m)", "zaxis_title": "z (m)"}
+    )
+
+    fig.update_layout(template="plotly_dark")
+
+    # Make only the grid lines thicker in the template
+    fig.update_layout(
+        scene={
+            "xaxis": {"showgrid": True, "gridwidth": 5},
+            "yaxis": {"showgrid": True, "gridwidth": 5},
+            "zaxis": {"showgrid": True, "gridwidth": 5},
+        }
+    )
+
+    fig.update_layout(scene={"aspectmode": "manual", "aspectratio": {"x": 20, "y": 20, "z": 20}})
+    # fig.update_layout(autosize=False, width=600, height=600)
+
+    # Remove marigns
+    fig.update_layout(margin={"l": 0, "r": 0, "b": 0, "t": 0})
 
     return fig
 

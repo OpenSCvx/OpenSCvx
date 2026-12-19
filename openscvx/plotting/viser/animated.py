@@ -26,7 +26,7 @@ import viser
 import viser.transforms as vtf
 
 from openscvx.plotting.viser.coordinates import model_vec_to_viser_xyz
-from openscvx.plotting.viser.primitives import _generate_cone_mesh
+from openscvx.plotting.viser.primitives import _generate_cone_mesh, _generate_ellipsoid_mesh
 
 # Type alias for update callbacks: fn(frame_idx: int) -> None
 UpdateCallback = Callable[[int], None]
@@ -214,6 +214,145 @@ def add_target_markers(
         results.append((handle, update))
 
     return results
+
+
+def add_animated_subject_ellipsoid(
+    server: viser.ViserServer,
+    centers: np.ndarray,
+    semi_axes: np.ndarray,
+    axes: np.ndarray | None = None,
+    name: str = "subject_ellipsoid",
+    color: tuple[int, int, int] = (255, 120, 80),
+    opacity: float = 0.45,
+    subdivisions: int = 2,
+) -> tuple[object, UpdateCallback | None]:
+    """Add an oriented ellipsoid that tracks a moving center trajectory.
+
+    ``_generate_ellipsoid_mesh`` takes *inverse* semi-axes (same convention as
+    ``add_ellipsoid_obstacles``), so this helper converts ``semi_axes`` first.
+
+    Args:
+        server: ViserServer instance
+        centers: Center positions, shape (3,) static or (N, 3) moving
+        semi_axes: Principal semi-axis lengths, shape ``(3,)`` (fixed) or
+            ``(N, 3)`` (per-frame, e.g. eroding inspection radii)
+        axes: Rotation from principal axes into world. Shape ``(3, 3)`` (fixed)
+            or ``(N, 3, 3)`` (per-frame attitude). Identity if None.
+        name: Scene path suffix
+        color: RGB mesh color
+        opacity: Mesh opacity
+        subdivisions: Icosphere subdivisions for the mesh
+
+    Returns:
+        ``(handle, update_callback)``. ``update_callback`` is None if static.
+    """
+    centers = np.asarray(centers, dtype=np.float64)
+    semi_arr = np.asarray(semi_axes, dtype=np.float64)
+    semi_time_varying = semi_arr.ndim == 2 and semi_arr.shape[0] > 1
+    ax_arr = None if axes is None else np.asarray(axes, dtype=np.float64)
+
+    def _axes_at(idx: int) -> np.ndarray | None:
+        if ax_arr is None:
+            return None
+        if ax_arr.ndim == 3:
+            return ax_arr[min(idx, ax_arr.shape[0] - 1)]
+        return ax_arr
+
+    def _inv_radii_at(idx: int) -> np.ndarray:
+        if semi_time_varying:
+            return 1.0 / semi_arr[min(idx, semi_arr.shape[0] - 1)]
+        return 1.0 / semi_arr.reshape(3)
+
+    is_moving = centers.ndim == 2 and centers.shape[0] > 1
+    center0 = centers[0] if is_moving else centers
+    ax0 = _axes_at(0)
+
+    vertices, faces = _generate_ellipsoid_mesh(center0, _inv_radii_at(0), ax0, subdivisions)
+    handle = server.scene.add_mesh_simple(
+        f"/targets/{name}/mesh",
+        vertices=vertices,
+        faces=faces,
+        color=color,
+        opacity=opacity,
+    )
+
+    axes_time_varying = ax_arr is not None and ax_arr.ndim == 3
+    if not is_moving and not axes_time_varying and not semi_time_varying:
+        return handle, None
+
+    n_frames = max(
+        centers.shape[0] if is_moving else 1,
+        ax_arr.shape[0] if axes_time_varying else 1,
+        semi_arr.shape[0] if semi_time_varying else 1,
+    )
+
+    def update(frame_idx: int) -> None:
+        idx = min(frame_idx, n_frames - 1)
+        center = centers[min(idx, len(centers) - 1)] if is_moving else centers
+        new_vertices, _ = _generate_ellipsoid_mesh(
+            center, _inv_radii_at(idx), _axes_at(idx), subdivisions
+        )
+        handle.vertices = new_vertices
+
+    return handle, update
+
+
+def add_animated_subject_polytope(
+    server: viser.ViserServer,
+    centers: np.ndarray,
+    vertices_local: np.ndarray,
+    axes: np.ndarray | None = None,
+    name: str = "subject_polytope",
+    color: tuple[int, int, int] = (80, 160, 220),
+    opacity: float = 0.45,
+) -> tuple[object, UpdateCallback | None]:
+    """Add a convex polytope (V-rep) that tracks a moving center trajectory.
+
+    World vertices at a frame are ``center + axes @ v_local`` for each local
+    vertex. Faces come from the convex hull of the local vertices (fixed topology).
+
+    Args:
+        server: ViserServer instance
+        centers: Center positions, shape (3,) static or (N, 3) moving
+        vertices_local: Body-frame vertices, shape (M, 3)
+        axes: Rotation (3, 3) from body into world. Identity if None.
+        name: Scene path suffix
+        color: RGB mesh color
+        opacity: Mesh opacity
+
+    Returns:
+        ``(handle, update_callback)``. ``update_callback`` is None if static.
+    """
+    from scipy.spatial import ConvexHull
+
+    centers = np.asarray(centers, dtype=np.float64)
+    verts_l = np.asarray(vertices_local, dtype=np.float64).reshape(-1, 3)
+    ax = np.eye(3) if axes is None else np.asarray(axes, dtype=np.float64)
+
+    hull = ConvexHull(verts_l)
+    faces = np.asarray(hull.simplices, dtype=np.int32)
+
+    def _world_vertices(center: np.ndarray) -> np.ndarray:
+        return (ax @ verts_l.T).T + np.asarray(center, dtype=np.float64).reshape(3)
+
+    is_moving = centers.ndim == 2 and centers.shape[0] > 1
+    center0 = centers[0] if is_moving else centers
+    handle = server.scene.add_mesh_simple(
+        f"/targets/{name}/mesh",
+        vertices=_world_vertices(center0).astype(np.float32),
+        faces=faces,
+        color=color,
+        opacity=opacity,
+    )
+
+    if not is_moving:
+        return handle, None
+
+    def update(frame_idx: int) -> None:
+        idx = min(frame_idx, len(centers) - 1)
+        handle.vertices = _world_vertices(centers[idx]).astype(np.float32)
+
+    return handle, update
 
 
 def _rotate_vector_by_quaternion(v: np.ndarray, q: np.ndarray) -> np.ndarray:
@@ -426,6 +565,14 @@ def add_attitude_frame(
     return handle, update
 
 
+def _as_frame_scalar(value, idx: int) -> float:
+    """Index a scalar or per-frame array; last value is held if ``idx`` overruns."""
+    arr = np.asarray(value, dtype=np.float64).reshape(-1)
+    if arr.size == 1:
+        return float(arr[0])
+    return float(arr[min(idx, arr.size - 1)])
+
+
 def _generate_viewcone_vertices(
     half_angle_x: float,
     half_angle_y: float | None,
@@ -617,8 +764,9 @@ def add_viewcone(
         attitude: Quaternion array of shape (N, 4) in [w, x, y, z] format, or None to skip
         half_angle_x: Half-angle of the cone in x direction (radians).
             For symmetric cones, this is pi/alpha_x where alpha_x is the constraint parameter.
+            A per-frame array of shape ``(N,)`` or ``(N, 1)`` zooms the cone over time.
         half_angle_y: Half-angle in y direction (radians). If None, uses half_angle_x.
-            For asymmetric constraints, this is pi/alpha_y.
+            For asymmetric constraints, this is pi/alpha_y. Same array convention as x.
         scale: Depth/length of the cone visualization
         norm_type: p-norm value (1, 2, 3, ..., or "inf" for infinity norm)
         R_sb: Body-to-sensor rotation matrix, shape (3, 3) for a fixed sensor or
@@ -646,9 +794,18 @@ def add_viewcone(
     attitude = np.asarray(attitude, dtype=np.float64)
     sensor_rotation = _sensor_rotation_at(R_sb, len(pos))
 
-    # Rigid sensor-frame geometry; only the parent frame pose is updated each step.
+    hy_src = half_angle_y if half_angle_y is not None else half_angle_x
+    hx_arr = np.asarray(half_angle_x, dtype=np.float64).reshape(-1)
+    hy_arr = np.asarray(hy_src, dtype=np.float64).reshape(-1)
+    fov_varies = hx_arr.size > 1 or hy_arr.size > 1
+
+    # Rigid sensor-frame geometry; pose (and, if FOV varies, vertices) update each step.
     base_vertices = _generate_viewcone_vertices(
-        half_angle_x, half_angle_y, scale, norm_type, n_segments
+        _as_frame_scalar(half_angle_x, 0),
+        _as_frame_scalar(hy_src, 0),
+        scale,
+        norm_type,
+        n_segments,
     )
     n_base_verts = len(base_vertices) - 1  # Exclude apex
 
@@ -662,8 +819,10 @@ def add_viewcone(
         axes_radius=0.0,
     )
 
+    ring_handle = None
+    mesh_handle = None
     if ring_only:
-        server.scene.add_line_segments(
+        ring_handle = server.scene.add_line_segments(
             f"{name}/ring",
             points=_viewcone_ring_segments_sensor(base_vertices),
             colors=color,
@@ -671,7 +830,7 @@ def add_viewcone(
         )
     else:
         faces = _generate_viewcone_faces(n_base_verts)
-        server.scene.add_mesh_simple(
+        mesh_handle = server.scene.add_mesh_simple(
             f"{name}/mesh",
             vertices=base_vertices,
             faces=faces,
@@ -686,6 +845,18 @@ def add_viewcone(
         )
         frame.position = position
         frame.wxyz = wxyz
+        if fov_varies:
+            verts = _generate_viewcone_vertices(
+                _as_frame_scalar(half_angle_x, frame_idx),
+                _as_frame_scalar(hy_src, frame_idx),
+                scale,
+                norm_type,
+                n_segments,
+            )
+            if ring_handle is not None:
+                ring_handle.points = _viewcone_ring_segments_sensor(verts)
+            if mesh_handle is not None:
+                mesh_handle.vertices = verts
 
     return frame, update
 

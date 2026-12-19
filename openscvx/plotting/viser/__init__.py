@@ -61,6 +61,8 @@ constraints, etc.), see the files under ``examples/``.
 # Server setup, animated components, Plotly integration, static primitives, and SCP visualization
 from .animated import (
     UpdateCallback,
+    add_animated_subject_ellipsoid,
+    add_animated_subject_polytope,
     add_animated_trail,
     add_animation_controls,
     add_attitude_frame,
@@ -82,6 +84,7 @@ from .plotly_integration import (
     add_animated_vector_norm_plot,
 )
 from .primitives import (
+    add_box_obstacles,
     add_ellipsoid_obstacles,
     add_gates,
     add_ghost_trajectory,
@@ -104,6 +107,7 @@ __all__ = [
     "compute_grid_size",
     # Static primitives
     "add_gates",
+    "add_box_obstacles",
     "add_ellipsoid_obstacles",
     "add_glideslope_cone",
     "add_ghost_trajectory",
@@ -112,6 +116,8 @@ __all__ = [
     # Animated components
     "UpdateCallback",
     "add_animated_trail",
+    "add_animated_subject_ellipsoid",
+    "add_animated_subject_polytope",
     "add_position_marker",
     "add_target_marker",
     "add_target_markers",

@@ -9,11 +9,35 @@ to the value ``jnp.linalg.norm`` expects. ``Inv`` lowers to a full matrix invers
 here — a node the CVXPy backend rejects as non-convex.
 """
 
+import jax
 import jax.numpy as jnp
 
 # Expression types to handle — uncomment as you paste visitors:
 from openscvx.symbolic.expr.linalg import Diag, Inv, Norm, Sum, Transpose
 from openscvx.symbolic.lowerers.jax._registry import visitor  # noqa: F401
+
+
+@jax.custom_jvp
+def _vector_norm2(v):
+    """Euclidean norm whose JVP is defined at the origin.
+
+    ``jnp.linalg.norm`` uses ``v / ||v||``, which is ``0/0`` at ``v = 0``.
+    Those NaNs leak through inactive CTCS penalties (``0 * NaN``) into
+    structurally zero entries of ``A_d``, and CVXPY then rejects the
+    sparsity pattern. The zero vector is a valid subgradient at the origin.
+    """
+    return jnp.linalg.norm(v)
+
+
+@_vector_norm2.defjvp
+def _vector_norm2_jvp(primals, tangents):
+    (v,) = primals
+    (dv,) = tangents
+    n = jnp.linalg.norm(v)
+    # Keep 1/n out of a where-false branch: reverse-mode transposes the
+    # JVP, and ``(v · dv) / n`` is 0/0 at the origin.
+    inv_n = jnp.where(n > 0, 1.0 / n, 0.0)
+    return n, jnp.vdot(v, dv) * inv_n
 
 
 @visitor(Transpose)
@@ -70,13 +94,25 @@ def _visit_norm(lowerer, node: Norm):
     f = lowerer.lower(node.operand)
     ord_val = node.ord
 
-    # Convert string ord values to appropriate JAX values
     if ord_val == "inf":
-        ord_val = jnp.inf
+        jax_ord = jnp.inf
     elif ord_val == "-inf":
-        ord_val = -jnp.inf
-    elif ord_val == "fro":
-        # For vectors, Frobenius norm is the same as 2-norm
-        ord_val = None  # Default is 2-norm
+        jax_ord = -jnp.inf
+    else:
+        jax_ord = ord_val
 
-    return lambda x, u, node, params: jnp.linalg.norm(f(x, u, node, params), ord=ord_val)
+    # Vector Euclidean / Frobenius: finite JVP at 0. Matrix ``ord=2`` is the
+    # spectral norm — its JVP is not ``⟨M, dM⟩ / ‖M‖_F``, so leave that to JAX.
+    if jax_ord in (None, 2, "fro"):
+
+        def _norm(x, u, node, params):
+            v = f(x, u, node, params)
+            if jax_ord == "fro":
+                return _vector_norm2(jnp.ravel(v))
+            if getattr(v, "ndim", 1) <= 1:
+                return _vector_norm2(v)
+            return jnp.linalg.norm(v, ord=2 if jax_ord == 2 else None)
+
+        return _norm
+
+    return lambda x, u, node, params: jnp.linalg.norm(f(x, u, node, params), ord=jax_ord)

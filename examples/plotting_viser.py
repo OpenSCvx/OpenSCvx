@@ -27,6 +27,8 @@ from openscvx.algorithms import OptimizationResults
 from openscvx.plotting import plot_controls
 from openscvx.plotting.viser import (
     add_animated_plotly_vline,
+    add_animated_subject_ellipsoid,
+    add_animated_subject_polytope,
     add_animated_trail,
     add_animated_vector_norm_plot,
     add_animation_controls,
@@ -53,6 +55,7 @@ from openscvx.plotting.viser import (
     place_body_frame,
     place_viewcone,
 )
+from openscvx.plotting.viser.animated import _as_frame_scalar
 
 # =============================================================================
 # Manual-stepping handle (for offline rendering)
@@ -111,11 +114,14 @@ def create_animated_plotting_server(
     show_viewcone: bool = True,
     viewcone_scale: float = 10.0,
     viewcone_ring_only: bool = False,
+    viewcone_color: tuple[int, int, int] | None = None,
+    viewcone_opacity: float = 0.4,
     target_radius: float = 1.0,
     waypoint_positions: list[np.ndarray] | None = None,
     waypoint_colors: list[tuple[int, int, int]] | None = None,
     show_control_plot: str | None = None,
     show_control_norm_plot: str | None = None,
+    extra_plotly: list[tuple[object, str]] | None = None,
     trail_point_size: float = 0.15,
     show_grid: bool = True,
     scene_scale: float = 1.0,
@@ -148,7 +154,8 @@ def create_animated_plotting_server(
             Expected keys in results (beyond trajectory data):
             - vertices: Gate/obstacle vertices (optional)
             - R_sb: Body-to-sensor rotation matrix for viewcone (optional)
-            - alpha_x, alpha_y: Sensor cone half-angle parameters (optional)
+            - alpha_x, alpha_y: Sensor cone half-angle parameters (optional).
+              Scalars, or per-frame arrays for a variable-FOV sensor.
             - norm_type: Norm type for viewcone constraint (optional, default 2)
             - init_poses: List of viewplanning target positions (optional)
             - waypoint_positions: Static task waypoints (optional)
@@ -173,6 +180,9 @@ def create_animated_plotting_server(
         show_viewcone: If True and R_sb is in results, show camera viewcone
         viewcone_scale: Size/depth of viewcone mesh
         viewcone_ring_only: If True, render viewcone as a base-ring outline only
+        viewcone_color: Optional RGB for the viewcone mesh/ring. Defaults to
+            coral when ``viewcone_ring_only`` else a viridis sample.
+        viewcone_opacity: Opacity for the solid viewcone mesh.
         target_radius: Radius of target marker spheres
         waypoint_positions: Static task waypoints (e.g. zigzag nodes). Falls back to
             ``results["waypoint_positions"]`` when omitted.
@@ -181,6 +191,8 @@ def create_animated_plotting_server(
             showing each control component vs time with animated markers
         show_control_norm_plot: If provided with a control name, displays norm plot
             showing ‖control‖₂ vs time with animated marker
+        extra_plotly: Optional ``(figure, folder_name)`` Plotly figures to embed
+            in the GUI with an animated time cursor.
         show_grid: Whether to show the grid (default True)
         scene_scale: Divide all positions (and lengths) by this factor. Use >1 for
             large-scale trajectories (e.g., 100.0 for km-scale problems).
@@ -207,17 +219,19 @@ def create_animated_plotting_server(
     attitude = results.trajectory.get(attitude_key)
     traj_time = results.trajectory["time"]
 
-    # Viewcone parameters from results
+    # Viewcone parameters from results. alpha_x / alpha_y may be scalars or
+    # per-frame arrays (variable-FOV sensors); add_viewcone accepts both.
     R_sb = results.get("R_sb")
     alpha_x = results.get("alpha_x")
     alpha_y = results.get("alpha_y")
     norm_type = results.get("norm_type", 2)
 
-    # Compute half-angles in radians from alpha parameters
     # alpha_x defines the cone half-angle as pi/alpha_x radians
     if alpha_x is not None:
-        half_angle_x = np.pi / alpha_x
-        half_angle_y = np.pi / alpha_y if alpha_y is not None else half_angle_x
+        half_angle_x = np.pi / np.asarray(alpha_x, dtype=np.float64)
+        half_angle_y = (
+            np.pi / np.asarray(alpha_y, dtype=np.float64) if alpha_y is not None else half_angle_x
+        )
     else:
         # Default: 60 degree full FOV
         half_angle_x = np.radians(30.0)
@@ -508,26 +522,28 @@ def create_animated_plotting_server(
 
         # Add viewcone mesh if R_sb is available and enabled
         if show_viewcone and R_sb is not None and attitude is not None:
-            if viewcone_ring_only:
-                # Match thrust vector styling so ring + thrust read as one element.
-                viewcone_color = (255, 100, 100)
-            else:
-                # Compute viewcone color from viridis colormap (fallback if matplotlib missing)
-                global plt
-                if plt is None:
-                    try:  # pragma: no cover
-                        import matplotlib.pyplot as _plt
-
-                        plt = _plt
-                    except Exception:
-                        plt = None
-
-                if plt is not None:
-                    cmap = plt.get_cmap("viridis")
-                    rgb = cmap(0.4)[:3]
-                    viewcone_color = tuple(int(c * 255) for c in rgb)
+            cone_rgb = viewcone_color
+            if cone_rgb is None:
+                if viewcone_ring_only:
+                    # Match thrust vector styling so ring + thrust read as one element.
+                    cone_rgb = (255, 100, 100)
                 else:
-                    viewcone_color = (80, 180, 200)
+                    # Viridis sample (fallback if matplotlib missing)
+                    global plt
+                    if plt is None:
+                        try:  # pragma: no cover
+                            import matplotlib.pyplot as _plt
+
+                            plt = _plt
+                        except Exception:
+                            plt = None
+
+                    if plt is not None:
+                        cmap = plt.get_cmap("viridis")
+                        rgb = cmap(0.4)[:3]
+                        cone_rgb = tuple(int(c * 255) for c in rgb)
+                    else:
+                        cone_rgb = (80, 180, 200)
 
             _, update_viewcone = add_viewcone(
                 server,
@@ -538,12 +554,38 @@ def create_animated_plotting_server(
                 scale=viewcone_scale,
                 norm_type=norm_type,
                 R_sb=R_sb,
-                color=viewcone_color,
+                color=cone_rgb,
                 wireframe=False,
                 ring_only=viewcone_ring_only,
-                opacity=0.4,
+                opacity=viewcone_opacity,
             )
             update_callbacks.append(update_viewcone)
+
+        for i, extra in enumerate(results.get("extra_viewcones") or []):
+            extra_rsb = extra.get("R_sb")
+            extra_ax = extra.get("alpha_x")
+            extra_ay = extra.get("alpha_y", extra_ax)
+            if extra_rsb is None or extra_ax is None or attitude is None:
+                continue
+            extra_hx = np.pi / np.asarray(extra_ax, dtype=np.float64)
+            extra_hy = np.pi / np.asarray(extra_ay, dtype=np.float64)
+            extra_scale = float(extra.get("scale", viewcone_scale))
+            _, update_extra = add_viewcone(
+                server,
+                pos,
+                attitude,
+                half_angle_x=extra_hx,
+                half_angle_y=extra_hy,
+                scale=extra_scale,
+                norm_type=extra.get("norm_type", 2),
+                R_sb=np.asarray(extra_rsb, dtype=np.float64),
+                color=tuple(extra.get("color", (255, 196, 72))),
+                wireframe=False,
+                ring_only=bool(extra.get("ring_only", viewcone_ring_only)),
+                opacity=float(extra.get("opacity", 0.3)),
+                name=str(extra.get("name", f"viewcone_extra_{i}")),
+            )
+            update_callbacks.append(update_extra)
 
     # Add target markers for viewplanning problems
     if init_poses is not None:
@@ -554,6 +596,59 @@ def create_animated_plotting_server(
         for _, update in target_results:
             if update is not None:
                 update_callbacks.append(update)
+
+        # Optional oriented subject ellipsoid / polytope tracking the primary keypoint
+        subject_semi = results.get("subject_ellipsoid_semi_axes")
+        if subject_semi is not None and len(scaled_init_poses) > 0:
+            subject_axes = results.get("subject_ellipsoid_axes")
+            spin_rate = results.get("subject_ellipsoid_spin_rate")
+            ax_arg = None if subject_axes is None else np.asarray(subject_axes, dtype=np.float64)
+            if spin_rate is not None and ax_arg is not None and ax_arg.ndim == 2:
+                t_full = np.asarray(results.trajectory["time"], dtype=np.float64).flatten()
+                c = np.cos(float(spin_rate) * t_full)
+                s = np.sin(float(spin_rate) * t_full)
+                ax_traj = np.empty((len(t_full), 3, 3), dtype=np.float64)
+                for k in range(len(t_full)):
+                    Rz = np.array([[c[k], -s[k], 0.0], [s[k], c[k], 0.0], [0.0, 0.0, 1.0]])
+                    ax_traj[k] = Rz @ ax_arg
+                ax_arg = ax_traj
+            _, update_ellip = add_animated_subject_ellipsoid(
+                server,
+                centers=scaled_init_poses[0],
+                semi_axes=np.asarray(subject_semi, dtype=np.float64) / scene_scale,
+                axes=ax_arg,
+                subdivisions=3,
+            )
+            if update_ellip is not None:
+                update_callbacks.append(update_ellip)
+
+        subject_poly_verts = results.get("subject_polytope_vertices")
+        if subject_poly_verts is not None and len(scaled_init_poses) > 0:
+            subject_poly_axes = results.get("subject_polytope_axes")
+            _, update_poly = add_animated_subject_polytope(
+                server,
+                centers=scaled_init_poses[0],
+                vertices_local=np.asarray(subject_poly_verts, dtype=np.float64) / scene_scale,
+                axes=(
+                    None
+                    if subject_poly_axes is None
+                    else np.asarray(subject_poly_axes, dtype=np.float64)
+                ),
+            )
+            if update_poly is not None:
+                update_callbacks.append(update_poly)
+
+        # Animated LoS / relative vector from drone → each time-aligned target
+        if relative_vector and pos is not None:
+            for i, tgt in enumerate(scaled_init_poses):
+                tgt_arr = np.asarray(tgt, dtype=np.float32)
+                if tgt_arr.ndim == 2 and len(tgt_arr) == len(pos):
+                    _, update_rel = _add_relative_vector(
+                        f"/relative_vector/target_{i}",
+                        drone_pos=np.asarray(pos, dtype=np.float32),
+                        target_pos=tgt_arr,
+                    )
+                    update_callbacks.append(update_rel)
 
     waypoints = (
         waypoint_positions if waypoint_positions is not None else results.get("waypoint_positions")
@@ -788,6 +883,18 @@ def create_animated_plotting_server(
             )
             update_callbacks.append(update_vline)
 
+    if extra_plotly:
+        t_flat = np.asarray(traj_time, dtype=np.float64).flatten()
+        for fig, folder_name in extra_plotly:
+            _, update_extra = add_animated_plotly_vline(
+                server,
+                fig,
+                time_array=t_flat,
+                folder_name=folder_name,
+                aspect=2.8,
+            )
+            update_callbacks.append(update_extra)
+
     # Wire up playback — either the wall-clock GUI loop, or a manual-step handle.
     callbacks = [cb for cb in update_callbacks if cb is not None]
     if controls == "gui":
@@ -1010,6 +1117,118 @@ def build_arm_line_snapshot_builder(
     return builder
 
 
+FR3_LINK_VISUAL_FILES: dict[str, list[str]] = {
+    "fr3v2_link0": [
+        "link0_0.obj",
+        "link0_1.obj",
+        "link0_2.obj",
+        "link0_3.obj",
+        "link0_4.obj",
+        "link0_5.obj",
+    ],
+    "fr3v2_link1": ["link1_3.obj"],
+    "fr3v2_link2": ["link2_3.obj"],
+    "fr3v2_link3": ["link3_3.obj"],
+    "fr3v2_link4": ["link4_3.obj"],
+    "fr3v2_link5": ["link5_3.obj", "link5_4.obj"],
+    "fr3v2_link6": [
+        "link6_0.obj",
+        "link6_1.obj",
+        "link6_2.obj",
+        "link6_3.obj",
+        "link6_4.obj",
+        "link6_5.obj",
+        "link6_6.obj",
+        "link6_7.obj",
+        "link6_8.obj",
+        "link6_9.obj",
+    ],
+    "fr3v2_link7": [
+        "link7_0.obj",
+        "link7_1.obj",
+        "link7_2.obj",
+        "link7_3.obj",
+        "link7_4.obj",
+        "link7_5.obj",
+        "link7_6.obj",
+    ],
+}
+
+FR3_LINK_COLORS: dict[str, tuple[int, int, int]] = {
+    "fr3v2_link0": (120, 120, 120),
+    "fr3v2_link1": (215, 215, 218),
+    "fr3v2_link2": (215, 215, 218),
+    "fr3v2_link3": (215, 215, 218),
+    "fr3v2_link4": (215, 215, 218),
+    "fr3v2_link5": (210, 210, 215),
+    "fr3v2_link6": (200, 205, 215),
+    "fr3v2_link7": (190, 195, 210),
+}
+
+
+def load_franka_fr3_cad_links(
+    angle_traj: np.ndarray,
+    *,
+    n_joints: int = 7,
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, np.ndarray]]:
+    """Load FR3 v2 visual meshes and pose them with MuJoCo FK.
+
+    Returns:
+        ``(link_meshes_local, link_world_T)`` where each mesh is
+        ``(vertices, faces)`` in the body frame and ``link_world_T[name]`` is
+        ``(n_frames, 4, 4)``.
+    """
+    from pathlib import Path
+
+    import mujoco
+    import trimesh
+
+    from openscvx.integrations.menagerie import get_xml_path
+
+    xml_path = Path(str(get_xml_path("franka_fr3_v2", prefer_mjx=False)))
+    mj_model = mujoco.MjModel.from_xml_path(str(xml_path))
+    mj_model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONTACT
+    mj_data = mujoco.MjData(mj_model)
+    asset_dir = xml_path.parent / "assets"
+
+    angle_traj = np.asarray(angle_traj, dtype=np.float64)
+    n_frames = len(angle_traj)
+    link_meshes_local: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    link_body_ids: dict[str, int] = {}
+
+    for link_name, files in FR3_LINK_VISUAL_FILES.items():
+        all_verts, all_faces, offset = [], [], 0
+        for fname in files:
+            obj_path = asset_dir / fname
+            if not obj_path.exists():
+                continue
+            tm = trimesh.load(str(obj_path), force="mesh", process=False)
+            all_verts.append(np.asarray(tm.vertices, dtype=np.float32))
+            all_faces.append(np.asarray(tm.faces, dtype=np.uint32) + offset)
+            offset += len(tm.vertices)
+        if not all_verts:
+            continue
+        link_meshes_local[link_name] = (np.vstack(all_verts), np.vstack(all_faces))
+        link_body_ids[link_name] = mujoco.mj_name2id(
+            mj_model, mujoco.mjtObj.mjOBJ_BODY, link_name
+        )
+
+    if not link_meshes_local:
+        raise RuntimeError(f"No FR3 visual meshes found under {asset_dir}")
+
+    link_world_T = {name: np.zeros((n_frames, 4, 4)) for name in link_meshes_local}
+    for t_idx in range(n_frames):
+        mj_data.qpos[:n_joints] = angle_traj[t_idx]
+        mujoco.mj_kinematics(mj_model, mj_data)
+        for name, body_id in link_body_ids.items():
+            T = np.eye(4)
+            T[:3, :3] = mj_data.xmat[body_id].copy().reshape(3, 3)
+            T[:3, 3] = mj_data.xpos[body_id].copy()
+            link_world_T[name][t_idx] = T
+
+    return link_meshes_local, link_world_T
+
+
 def build_cad_link_snapshot_builder(
     link_meshes: dict[str, tuple[np.ndarray, np.ndarray]],
     link_world_T: dict[str, np.ndarray],
@@ -1185,8 +1404,10 @@ def create_snapshot_plotting_server(
     alpha_y = results.get("alpha_y")
     norm_type = results.get("norm_type", 2)
     if alpha_x is not None:
-        half_angle_x = np.pi / alpha_x
-        half_angle_y = np.pi / alpha_y if alpha_y is not None else half_angle_x
+        half_angle_x = np.pi / np.asarray(alpha_x, dtype=np.float64)
+        half_angle_y = (
+            np.pi / np.asarray(alpha_y, dtype=np.float64) if alpha_y is not None else half_angle_x
+        )
     else:
         half_angle_x = np.radians(30.0)
         half_angle_y = half_angle_x
@@ -1265,6 +1486,13 @@ def create_snapshot_plotting_server(
             )
             / scene_scale
         )
+    elif init_poses is not None:
+        # Time-aligned subject trajectory from cinema-style init_poses
+        for p in init_poses:
+            arr = np.asarray(p, dtype=np.float32)
+            if arr.ndim == 2 and len(arr) == len(pos):
+                target_traj_scaled = arr / scene_scale
+                break
 
     logo_trace_points: np.ndarray | None = None
     if has_attitude and results.get("extend_boresight", False):
@@ -1398,8 +1626,8 @@ def create_snapshot_plotting_server(
                     f"/snapshots/viewcone_{i}",
                     pos[frame_idx],
                     attitude[frame_idx],
-                    half_angle_x=half_angle_x,
-                    half_angle_y=half_angle_y,
+                    half_angle_x=_as_frame_scalar(half_angle_x, frame_idx),
+                    half_angle_y=_as_frame_scalar(half_angle_y, frame_idx),
                     scale=viewcone_scale,
                     norm_type=norm_type,
                     R_sb=R_sb,
