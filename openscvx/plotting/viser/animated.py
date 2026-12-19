@@ -266,6 +266,25 @@ def add_animated_subject_ellipsoid(
     is_moving = centers.ndim == 2 and centers.shape[0] > 1
     center0 = centers[0] if is_moving else centers
     ax0 = _axes_at(0)
+    axes_time_varying = ax_arr is not None and ax_arr.ndim == 3
+
+    if is_moving and not axes_time_varying and not semi_time_varying:
+        # Rigid shape that only translates: build the mesh once about the origin and move
+        # the node, instead of resending every vertex each frame (much smaller recordings).
+        vertices, faces = _generate_ellipsoid_mesh(np.zeros(3), _inv_radii_at(0), ax0, subdivisions)
+        handle = server.scene.add_mesh_simple(
+            f"/targets/{name}/mesh",
+            vertices=vertices,
+            faces=faces,
+            color=color,
+            opacity=opacity,
+            position=tuple(float(x) for x in center0),
+        )
+
+        def update_position(frame_idx: int) -> None:
+            handle.position = tuple(float(x) for x in centers[min(frame_idx, len(centers) - 1)])
+
+        return handle, update_position
 
     vertices, faces = _generate_ellipsoid_mesh(center0, _inv_radii_at(0), ax0, subdivisions)
     handle = server.scene.add_mesh_simple(
@@ -276,7 +295,6 @@ def add_animated_subject_ellipsoid(
         opacity=opacity,
     )
 
-    axes_time_varying = ax_arr is not None and ax_arr.ndim == 3
     if not is_moving and not axes_time_varying and not semi_time_varying:
         return handle, None
 

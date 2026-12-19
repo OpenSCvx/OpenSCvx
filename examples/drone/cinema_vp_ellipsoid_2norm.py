@@ -271,13 +271,70 @@ plotting_dict = {
 }
 
 if __name__ == "__main__":
+    # ``--export-viser [PATH]`` writes the docs home-page recording (plus the camera
+    # view, with the ellipsoid's image, as picture-in-picture data) instead of serving.
+    from examples._viser_embed_export import (
+        default_recording_path,
+        export_handle_and_exit,
+        export_sensor_pip_json,
+        parse_export_viser_path,
+        set_initial_camera_look_at_trajectory,
+        thin_trajectory,
+    )
+
+    export_path = parse_export_viser_path(
+        default_output=default_recording_path("cinema_vp_ellipsoid_2norm")
+    )
+
     problem.initialize()
     problem.solve()
     results = problem.post_process()
+    if export_path is not None:
+        thin_trajectory(results)  # keeps the docs recording small
 
     traj_time = results.trajectory["time"].flatten()
     plotting_dict["init_poses"] = [np.asarray(get_kp_pose(traj_time, init_pose))]
     results.update(plotting_dict)
+
+    if export_path is not None:
+        export_fps, export_keyframes = 24.0, 160
+        handle = create_animated_plotting_server(
+            results,
+            thrust_key="thrust_force",
+            viewcone_scale=10.0,
+            show_grid=False,
+            controls="manual",
+        )
+        pos_traj = np.asarray(results.trajectory["position"], dtype=np.float64)
+        export_sensor_pip_json(
+            export_path.with_suffix(".pip.json"),
+            [
+                {
+                    "label": "Camera view",
+                    "color": (80, 200, 255),
+                    "positions": pos_traj,
+                    "attitudes": np.asarray(results.trajectory["attitude"], dtype=np.float64),
+                    "R_sb": R_sb,
+                    "fov": float(np.tan(np.pi / alpha_x)),
+                    "targets": [
+                        {
+                            "label": "Subject",
+                            "color": (255, 120, 80),  # subject ellipsoid color in the scene
+                            "positions": plotting_dict["init_poses"][0],
+                            "shape": L_world,
+                        }
+                    ],
+                }
+            ],
+            n_frames=handle.n_frames,
+            fps=export_fps,
+            max_keyframes=export_keyframes,
+        )
+        set_initial_camera_look_at_trajectory(
+            handle.server, pos_traj, eye_offset=(14.0, -44.0, 30.0)
+        )
+        handle.server.initial_camera.fov = float(np.deg2rad(50.0))
+        export_handle_and_exit(handle, export_path, fps=export_fps, max_keyframes=export_keyframes)
 
     traj_server = create_animated_plotting_server(
         results, thrust_key="thrust_force", viewcone_scale=10.0
