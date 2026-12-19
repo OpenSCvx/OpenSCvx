@@ -172,6 +172,90 @@ def add_ellipsoid_obstacles(
     return handles
 
 
+def _generate_box_mesh(
+    center: np.ndarray,
+    half_extents: np.ndarray,
+    axes: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Axis-aligned (or oriented) box as a triangle mesh.
+
+    Corner order matches ``add_gates`` / cinema occlusion box vertices so that
+    faces wind consistently for WebGL depth testing.
+    """
+    h = np.asarray(half_extents, dtype=np.float64).reshape(3)
+    c = np.asarray(center, dtype=np.float64).reshape(3)
+    ax = np.eye(3, dtype=np.float64) if axes is None else np.asarray(axes, dtype=np.float64)
+    corners_local = np.array(
+        [
+            [-h[0], -h[1], -h[2]],
+            [h[0], -h[1], -h[2]],
+            [h[0], h[1], -h[2]],
+            [-h[0], h[1], -h[2]],
+            [-h[0], -h[1], h[2]],
+            [h[0], -h[1], h[2]],
+            [h[0], h[1], h[2]],
+            [-h[0], h[1], h[2]],
+        ],
+        dtype=np.float64,
+    )
+    vertices = (corners_local @ ax.T + c).astype(np.float32)
+    # Two triangles per face (outward winding for the corner order above).
+    faces = np.array(
+        [
+            [0, 2, 1],
+            [0, 3, 2],  # -z
+            [4, 5, 6],
+            [4, 6, 7],  # +z
+            [0, 1, 5],
+            [0, 5, 4],  # -y
+            [2, 3, 7],
+            [2, 7, 6],  # +y
+            [0, 4, 7],
+            [0, 7, 3],  # -x
+            [1, 2, 6],
+            [1, 6, 5],  # +x
+        ],
+        dtype=np.uint32,
+    )
+    return vertices, faces
+
+
+def add_box_obstacles(
+    server: viser.ViserServer,
+    centers: list[np.ndarray],
+    half_extents: list[np.ndarray],
+    axes: list[np.ndarray] | None = None,
+    color: tuple[int, int, int] = (230, 140, 40),
+    opacity: float = 1.0,
+    wireframe: bool = False,
+) -> list:
+    """Add oriented box obstacles as solid (or wireframe) meshes.
+
+    Prefer this over ``add_gates`` when depth ordering matters — line segments
+    do not write a depth buffer the way triangle meshes do.
+    """
+    handles = []
+    if axes is None:
+        axes = [None] * len(centers)
+
+    for i, (center, half, ax) in enumerate(zip(centers, half_extents, axes)):
+        center = np.asarray(center, dtype=np.float64)
+        half = np.asarray(half, dtype=np.float64)
+        if ax is not None:
+            ax = np.asarray(ax, dtype=np.float64)
+        vertices, faces = _generate_box_mesh(center, half, ax)
+        handle = server.scene.add_mesh_simple(
+            f"/obstacles/box_{i}",
+            vertices=vertices,
+            faces=faces,
+            color=color,
+            wireframe=wireframe,
+            opacity=opacity if not wireframe else 1.0,
+        )
+        handles.append(handle)
+    return handles
+
+
 def add_gates(
     server: viser.ViserServer,
     vertices: list,
