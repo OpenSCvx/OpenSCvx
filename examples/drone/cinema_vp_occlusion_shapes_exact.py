@@ -510,7 +510,7 @@ plotting_dict = {
 
 if __name__ == "__main__":
     problem.initialize()
-    results = problem.solve()
+    problem.solve()
     results = problem.post_process()
 
     traj_time = results.trajectory["time"].flatten()

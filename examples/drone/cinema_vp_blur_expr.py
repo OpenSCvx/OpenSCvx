@@ -260,7 +260,7 @@ def solve_and_report(problem, *, label: str = "blur"):
     """Initialize, solve, post-process, and print motion-blur metrics."""
     problem.initialize()
     t0 = time_mod.perf_counter()
-    results = problem.solve()
+    problem.solve()
     solve_wall_s = time_mod.perf_counter() - t0
     results = problem.post_process()
     metrics = recompute_metrics(results, label=label, solve_wall_s=solve_wall_s)
