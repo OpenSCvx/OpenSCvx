@@ -26,12 +26,7 @@ from examples.drone._residuals import (
     plot_constraint_residuals,
     quat_to_dcm,
 )
-from examples.plotting import plot_camera_animation, plot_camera_view
-from examples.plotting_viser import (
-    create_animated_plotting_server,
-    create_scp_animated_plotting_server,
-    create_snapshot_plotting_server,
-)
+from examples.plotting_viser import create_animated_plotting_server
 from openscvx import Problem
 from openscvx.utils import get_kp_pose
 
@@ -179,7 +174,7 @@ mu = R_sb @ R_body.T @ (kp - position)
 L_s = R_sb @ R_body.T @ L_world
 
 for residual in ellipsoid_viewcone_residuals(mu, L_s, fov_tau[0]):
-    constraints.append(ox.ctcs(residual <= 0.0, penalty = "smooth_relu"))
+    constraints.append(ox.ctcs(residual <= 0.0, penalty="smooth_relu"))
 
 constraints.extend(
     [

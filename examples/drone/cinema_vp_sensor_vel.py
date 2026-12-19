@@ -148,8 +148,7 @@ def recompute_metrics(results, *, label: str, solve_wall_s: float, init_pose=INI
         range_max_res[k] = rng - MAX_RANGE
         ctrl_rate[k] = float(la.norm(np.concatenate([thrust[k], torque_traj[k]])))
 
-    trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
-    ctrl_effort = float(trapz(ctrl_rate, t))
+    ctrl_effort = float(np.trapezoid(ctrl_rate, t))
 
     fuel_opt = None
     if "fuel" in traj:
@@ -283,9 +282,7 @@ attitude_normalized = attitude
 kp_pose = get_kp_pose_symbolic(time[0], INIT_POSE)
 kp_vel = get_kp_vel_symbolic(time[0])
 p_s = p_s_geometric(attitude_normalized, position, kp_pose, R_SB)
-p_s_dot = sensor_frame_velocity(
-    attitude_normalized, angular_velocity, velocity, kp_vel, p_s, R_SB
-)
+p_s_dot = sensor_frame_velocity(attitude_normalized, angular_velocity, velocity, kp_vel, p_s, R_SB)
 u_dot = image_plane_velocity(p_s, p_s_dot)
 all_controls = ox.Concat(thrust_force, torque)
 
@@ -311,16 +308,14 @@ min_range_constraint = MIN_RANGE - ox.linalg.Norm(kp_pose - position)
 max_range_constraint = ox.linalg.Norm(kp_pose - position) - MAX_RANGE
 # Image-plane (UV) 2-norm cap. The look-at + matching-velocity seed has
 # ú = 0; the JAX 2-norm JVP is defined there (zero subgradient).
-sensor_vel_constraint = (
-    ox.linalg.Norm(u_dot) - SENSOR_VEL_MAX
-)
+sensor_vel_constraint = ox.linalg.Norm(u_dot) - SENSOR_VEL_MAX
 
 constraints.extend(
     [
-        ox.ctcs(1E2 * vp_constraint <= 0.0, penalty="squared_relu"),
+        ox.ctcs(1e2 * vp_constraint <= 0.0, penalty="squared_relu"),
         ox.ctcs(min_range_constraint <= 0.0, penalty="smooth_relu"),
         ox.ctcs(max_range_constraint <= 0.0, penalty="smooth_relu"),
-        ox.ctcs(4E2 * sensor_vel_constraint <= 0.0, idx=1, penalty="squared_relu"),
+        ox.ctcs(4e2 * sensor_vel_constraint <= 0.0, idx=1, penalty="squared_relu"),
     ]
 )
 

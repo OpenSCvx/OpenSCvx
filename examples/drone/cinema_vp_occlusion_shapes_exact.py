@@ -34,7 +34,7 @@ from examples.drone._residuals import (
     plot_constraint_residuals,
     sensor_frame_position,
 )
-from examples.plotting import plot_camera_animation, plot_camera_view
+from examples.plotting import plot_camera_animation
 from examples.plotting_viser import (
     create_animated_plotting_server,
     create_scp_animated_plotting_server,

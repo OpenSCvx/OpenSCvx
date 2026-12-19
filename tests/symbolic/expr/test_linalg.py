@@ -608,7 +608,9 @@ def test_norm_jax_l2_gradient_at_origin_is_finite():
     x._slice = slice(0, 3)
 
     fn = lower_to_jax(Norm(x, ord=2))
-    f = lambda x_val: fn(x_val, None, None, None)
+
+    def f(x_val):
+        return fn(x_val, None, None, None)
 
     g0_rev = jax.grad(f)(jnp.zeros(3))
     g0_fwd = jax.jacfwd(f)(jnp.zeros(3))

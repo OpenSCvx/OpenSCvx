@@ -220,9 +220,8 @@ def recompute_metrics(results, *, label: str, solve_wall_s: float, init_pose=INI
         range_max_res[k] = rng - MAX_RANGE
         ctrl_rate[k] = float(la.norm(np.concatenate([thrust[k], torque_traj[k]])))
 
-    trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
-    blur_geom = float(trapz(blur_rate, t))
-    ctrl_effort = float(trapz(ctrl_rate, t))
+    blur_geom = float(np.trapezoid(blur_rate, t))
+    ctrl_effort = float(np.trapezoid(ctrl_rate, t))
 
     blur_opt = None
     if "blur" in traj:
@@ -320,13 +319,11 @@ controls = [thrust_force, torque]
 J_b_inv = 1.0 / J_B
 J_b_diag = ox.linalg.Diag(J_B)
 
-attitude_normalized = attitude# / ox.linalg.Norm(attitude)
+attitude_normalized = attitude  # / ox.linalg.Norm(attitude)
 kp_pose = get_kp_pose_symbolic(time[0], INIT_POSE)
 kp_vel = get_kp_vel_symbolic(time[0])
 p_s = p_s_geometric(attitude_normalized, position, kp_pose, R_SB)
-p_s_dot = sensor_frame_velocity(
-    attitude_normalized, angular_velocity, velocity, kp_vel, p_s, R_SB
-)
+p_s_dot = sensor_frame_velocity(attitude_normalized, angular_velocity, velocity, kp_vel, p_s, R_SB)
 
 dynamics = {
     "position": velocity,
@@ -345,9 +342,7 @@ constraints = []
 for state in states:
     constraints.extend([ox.ctcs(state <= state.max), ox.ctcs(state.min <= state)])
 
-vp_constraint = (
-    ox.linalg.Norm(A_CONE @ p_s, ord=NORM_TYPE) - (C_BORESIGHT.T @ p_s)
-)
+vp_constraint = ox.linalg.Norm(A_CONE @ p_s, ord=NORM_TYPE) - (C_BORESIGHT.T @ p_s)
 min_range_constraint = MIN_RANGE - ox.linalg.Norm(kp_pose - position)
 max_range_constraint = ox.linalg.Norm(kp_pose - position) - MAX_RANGE
 
@@ -357,7 +352,7 @@ sensor_vel_constraint = ox.linalg.Norm(p_s_dot) - SENSOR_VEL_MAX
 
 constraints.extend(
     [
-        ox.ctcs(1E2 * vp_constraint <= 0.0, penalty="smooth_relu"),
+        ox.ctcs(1e2 * vp_constraint <= 0.0, penalty="smooth_relu"),
         ox.ctcs(min_range_constraint <= 0.0),
         ox.ctcs(max_range_constraint <= 0.0),
         ox.ctcs(sensor_vel_constraint <= 0.0),

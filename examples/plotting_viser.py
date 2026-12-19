@@ -1209,9 +1209,7 @@ def load_franka_fr3_cad_links(
         if not all_verts:
             continue
         link_meshes_local[link_name] = (np.vstack(all_verts), np.vstack(all_faces))
-        link_body_ids[link_name] = mujoco.mj_name2id(
-            mj_model, mujoco.mjtObj.mjOBJ_BODY, link_name
-        )
+        link_body_ids[link_name] = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, link_name)
 
     if not link_meshes_local:
         raise RuntimeError(f"No FR3 visual meshes found under {asset_dir}")
