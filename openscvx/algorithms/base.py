@@ -138,7 +138,12 @@ class Algorithm(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def initialize(self, iteration_fn: Callable, emitter: Callable) -> None:
+    def initialize(
+        self,
+        iteration_fn: Callable,
+        emitter: Callable,
+        stages: Tuple[Callable, Callable, Callable] | None = None,
+    ) -> None:
         """Store the fused SCP iteration body and per-iteration infrastructure.
 
         Args:
@@ -147,6 +152,9 @@ class Algorithm(ABC):
                 already wrapped in ``jax.jit`` by
                 :class:`~openscvx.problem.Problem`.
             emitter: Per-iteration diagnostics sink (printing queue / no-op).
+            stages: Optional JIT'd ``(prepare, solve, finalize)`` split of
+                ``iteration_fn`` (its ``stages`` attribute), letting ``step()``
+                time discretization and the convex solve separately.
         """
         raise NotImplementedError
 

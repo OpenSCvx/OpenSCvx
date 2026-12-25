@@ -68,7 +68,8 @@ class PenalizedTrustRegion(Algorithm):
     # Base columns emitted by PTR algorithm (before autotuner columns)
     BASE_COLUMNS: List[Column] = [
         Column("iter", "Iter", 4, "{:4d}"),
-        Column("subprop_time", "Step (ms)", 10, "{:6.2f}", min_verbosity=Verbosity.STANDARD),
+        Column("dis_time", "Dis (ms)", 8, "{:6.2f}", min_verbosity=Verbosity.STANDARD),
+        Column("subprop_time", "Solve (ms)", 10, "{:6.2f}", min_verbosity=Verbosity.STANDARD),
         Column("cost", "Cost", 8, "{: .1e}"),
         Column("J_tr", "J_tr", 8, "{: .1e}", color_J_tr, Verbosity.STANDARD),
         Column("J_vb", "J_vb", 8, "{: .1e}", color_J_vb, Verbosity.STANDARD),
@@ -100,6 +101,7 @@ class PenalizedTrustRegion(Algorithm):
         # the fused JAX-pure SCP body; ``step()`` is a thin Python wrapper that
         # calls it, records history, and emits.
         self._iteration_fn: Callable | None = None
+        self._stages: Tuple[Callable, Callable, Callable] | None = None
         self._emitter: Callable | None = None
 
         # Store states/controls for later re-resolution.
@@ -184,7 +186,12 @@ class PenalizedTrustRegion(Algorithm):
         all_columns = self.BASE_COLUMNS + self.autotuner.COLUMNS + self.TAIL_COLUMNS
         return [col for col in all_columns if col.min_verbosity <= verbosity]
 
-    def initialize(self, iteration_fn: Callable, emitter: Callable) -> None:
+    def initialize(
+        self,
+        iteration_fn: Callable,
+        emitter: Callable,
+        stages: Tuple[Callable, Callable, Callable] | None = None,
+    ) -> None:
         """Store the fused SCP iteration body and per-iteration infrastructure.
 
         ``iteration_fn`` is built and JIT-warmed by :meth:`Problem.initialize`;
@@ -192,8 +199,13 @@ class PenalizedTrustRegion(Algorithm):
         and emits diagnostics. The boundary conditions the subproblem pins are
         carried on :class:`AlgorithmState` (``x_init_pin`` / ``x_term_pin``), so
         there is no solver state to prime here.
+
+        When ``stages`` (the JIT'd ``(prepare, solve, finalize)`` split of
+        ``iteration_fn``) is given, :meth:`step` runs them one at a time so the
+        discretization and convex-solve times can be reported separately.
         """
         self._iteration_fn = iteration_fn
+        self._stages = stages
         self._emitter = emitter
 
     def step(
@@ -217,10 +229,26 @@ class PenalizedTrustRegion(Algorithm):
 
         iter_index = int(state.k)
 
-        t0 = time.time()
-        next_state, diag = self._iteration_fn(state, params)
-        jax.block_until_ready((next_state, diag))
-        step_time = time.time() - t0
+        if self._stages is not None:
+            prepare, solve, finalize = self._stages
+            t0 = time.perf_counter()
+            data = jax.block_until_ready(prepare(state, params))
+            t1 = time.perf_counter()
+            solution = jax.block_until_ready(solve(state, data))
+            t2 = time.perf_counter()
+            next_state, diag = jax.block_until_ready(finalize(state, solution, params))
+            t3 = time.perf_counter()
+            # Discretization time covers the current-iterate linearization and
+            # the candidate re-discretization + autotune; solve is the convex
+            # subproblem alone.
+            dis_time = (t1 - t0) + (t3 - t2)
+            solve_time = t2 - t1
+        else:
+            t0 = time.perf_counter()
+            next_state, diag = self._iteration_fn(state, params)
+            jax.block_until_ready((next_state, diag))
+            dis_time = float("nan")
+            solve_time = time.perf_counter() - t0
 
         # Fail loudly on a bad subproblem solve before it becomes the next
         # linearization point. Two gates: a non-OPTIMAL status from the backend
@@ -252,7 +280,8 @@ class PenalizedTrustRegion(Algorithm):
 
         emission_data = {
             "iter": iter_index,
-            "subprop_time": step_time * 1000.0,
+            "dis_time": dis_time * 1000.0,
+            "subprop_time": solve_time * 1000.0,
             "J_tr": scalars["J_tr"],
             "J_vb": scalars["J_vb"],
             "J_vc": scalars["J_vc"],

@@ -1289,14 +1289,20 @@ class Problem:
         self._solve_batched_fn = None
         self._solve_batched_key = None
         self._solve_batched_is_exported = False
-        self._iteration_fn = jax.jit(
-            self._algorithm.build_iteration(
-                dis_continuous=discretization_solver,
-                dis_impulsive=discretization_solver_impulsive,
-                jax_constraints=self._compiled_constraints,
-                solver_callback=self._solver.iteration_callback(),
-                settings=self.settings,
-            )
+        iteration_body = self._algorithm.build_iteration(
+            dis_continuous=discretization_solver,
+            dis_impulsive=discretization_solver_impulsive,
+            jax_constraints=self._compiled_constraints,
+            solver_callback=self._solver.iteration_callback(),
+            settings=self.settings,
+        )
+        self._iteration_fn = jax.jit(iteration_body)
+        # Separately JIT'd (prepare, solve, finalize) stages drive the Python
+        # ``.solve()`` loop so the discretization and convex-solve times can be
+        # reported apart; ``solve_jax`` / ``solve_batched`` keep the fused body.
+        body_stages = getattr(iteration_body, "stages", None)
+        iteration_stages = (
+            tuple(jax.jit(stage) for stage in body_stages) if body_stages is not None else None
         )
         # Sibling body for :meth:`solve_batched`'s internal ``vmap``. Under
         # ``save_compiled`` the inner solvers above are ``jax.export`` wrappers
@@ -1316,7 +1322,9 @@ class Problem:
             )
         else:
             self._iteration_fn_jit_inner = self._iteration_fn
-        self._algorithm.initialize(self._iteration_fn, self.emitter_function)
+        self._algorithm.initialize(
+            self._iteration_fn, self.emitter_function, stages=iteration_stages
+        )
 
         # Warm the JIT cache so the first ``.solve()`` doesn't pay the compile
         # cost. A single concrete call populates ``jax.jit``'s shape-keyed cache;
@@ -1327,7 +1335,15 @@ class Problem:
         # here would tax ``.solve()``-only users with ~1-3s of XLA compile work
         # they never benefit from.
         warmup_state = self._default_state()
-        jax.block_until_ready(self._iteration_fn(warmup_state, self._parameters))
+        if iteration_stages is not None:
+            # ``.solve()`` runs the staged path, so warm those caches instead of
+            # the fused body (``solve_jax`` retraces it inside its own loop).
+            prepare, solve, finalize = iteration_stages
+            data = prepare(warmup_state, self._parameters)
+            solution = solve(warmup_state, data)
+            jax.block_until_ready(finalize(warmup_state, solution, self._parameters))
+        else:
+            jax.block_until_ready(self._iteration_fn(warmup_state, self._parameters))
         print("✓ SCvx Subproblem Solver initialized")
 
         # Stop a printer from an earlier initialize(): two would race on the queue.
