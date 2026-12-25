@@ -138,7 +138,12 @@ def make_scp_iteration(
         settings: Problem configuration (scaling matrices, boundary types).
 
     Returns:
-        ``iteration_fn(state, params) -> (next_state, diagnostics)``.
+        ``iteration_fn(state, params) -> (next_state, diagnostics)``. It carries
+        a ``stages`` attribute, ``(prepare, solve, finalize)``, with
+        ``prepare(state, params) -> data`` (steps 1–4),
+        ``solve(state, data) -> solution`` (step 5) and
+        ``finalize(state, solution, params) -> (next_state, diagnostics)``
+        (step 6), so callers can time discretization and the convex solve apart.
     """
     N = settings.sim.n
     n_x = settings.sim.n_states
@@ -249,9 +254,8 @@ def make_scp_iteration(
                 cost = cost - x[-1, i]
         return cost
 
-    def iteration_fn(
-        state: AlgorithmState, params: dict
-    ) -> Tuple[AlgorithmState, IterationDiagnostics]:
+    def prepare(state: AlgorithmState, params: dict) -> SubproblemData:
+        """Steps 1–4: discretize and linearize about the current iterate."""
         # 1–2. Discretize the current iterate for the subproblem linearization.
         A_d, B_d, C_d, x_prop, x_prop_plus, D_d, E_d, _, _ = _discretize(state.x, state.u, params)
 
@@ -291,10 +295,12 @@ def make_scp_iteration(
             x_term=state.x_term_pin,
             params=params,
         )
+        return data
 
-        # 5. Solve the convex subproblem.
-        solution = solver_callback(state, data)
-
+    def finalize(
+        state: AlgorithmState, solution: SubproblemSolution, params: dict
+    ) -> Tuple[AlgorithmState, IterationDiagnostics]:
+        """Step 6: discretize the candidate, compute metrics, run the autotuner."""
         # 6a. Discretize the candidate for the autotuner's propagation fields
         # and the history's raw discretization matrices.
         _, _, _, cand_x_prop, cand_x_prop_plus, _, _, V_cand, W_cand = _discretize(
@@ -343,5 +349,18 @@ def make_scp_iteration(
             VC=VC,
         )
         return next_state, diagnostics
+
+    def iteration_fn(
+        state: AlgorithmState, params: dict
+    ) -> Tuple[AlgorithmState, IterationDiagnostics]:
+        data = prepare(state, params)
+        # 5. Solve the convex subproblem.
+        solution = solver_callback(state, data)
+        return finalize(state, solution, params)
+
+    # Expose the three stages so the Python-loop ``step()`` can JIT and time
+    # them separately (discretization vs. convex solve); the fused body above
+    # stays the single traced unit for ``solve_jax`` / ``solve_batched``.
+    iteration_fn.stages = (prepare, solver_callback, finalize)
 
     return iteration_fn
